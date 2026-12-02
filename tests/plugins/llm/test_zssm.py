@@ -33,7 +33,7 @@ async def zssm_model(app: App, mocker):
     from src.plugins.llm.data_source import set_available_model_names
 
     await set_available_model_names("QQClient_10000", ["test-model"])
-    mocker.patch("src.plugins.llm.handler.perf_counter", side_effect=[10.0, 15.1])
+    mocker.patch("src.plugins.llm.chat.handler.perf_counter", side_effect=[10.0, 15.1])
     reaction = mocker.patch("src.plugins.llm.plugins.zssm.send_reaction")
     return model, reaction
 
@@ -207,8 +207,8 @@ async def test_zssm_rejects_vision_only_temporary_model(app: App, zssm_model, mo
 @respx.mock(assert_all_called=True)
 async def test_zssm_explains_text_with_group_model(app: App, respx_mock: MockRouter, zssm_model, mocker):
     """直接输入文本时使用本群解释模型、专用提示词并关闭工具。"""
+    from src.plugins.llm import data_source as group_config
     from src.plugins.llm.config import ModelConfig, plugin_config
-    from src.plugins.llm.data_source import set_available_model_names, set_zssm_model_name
 
     default_model, _ = zssm_model
     explain_model = ModelConfig(
@@ -219,8 +219,10 @@ async def test_zssm_explains_text_with_group_model(app: App, respx_mock: MockRou
         api_key="sk-test",
     )
     mocker.patch.object(plugin_config, "models", [default_model, explain_model])
-    await set_available_model_names("QQClient_10000", ["test-model", "explain"])
-    await set_zssm_model_name("QQClient_10000", "explain")
+    await group_config.set_available_model_names("QQClient_10000", ["test-model", "explain"])
+    await group_config.set_zssm_model_name("QQClient_10000", "explain")
+    read_config = mocker.spy(group_config, "_get_config")
+    select_vision = mocker.spy(group_config, "_resolve_zssm_vision_model_name")
     explanation = json.dumps(
         {
             "output": "GIL 是 CPython 用来协调字节码执行的一把全局锁。",
@@ -269,6 +271,8 @@ async def test_zssm_explains_text_with_group_model(app: App, respx_mock: MockRou
         "image_descriptions": "",
         "resource_urls": [],
     }
+    read_config.assert_awaited_once_with("QQClient_10000")
+    select_vision.assert_not_called()
 
     _, reaction = zssm_model
     assert reaction.await_args_list == [
@@ -318,10 +322,10 @@ async def test_zssm_reads_bounded_message_links_via_tool(
     mocker.patch.object(plugin_config, "zssm_max_resources", 2)
     mocker.patch("pydantic_ai._ssrf.resolve_hostname", return_value=["93.184.216.34"])
     request_origin = "https://93.184.216.34"
-    page = "https://example.com/article"
+    page = "https://example.com/article_(details)"
     pdf = "https://example.com/guide.pdf"
     ignored = "https://example.com/over-limit"
-    page_route = respx_mock.get(f"{request_origin}/article").respond(
+    page_route = respx_mock.get(f"{request_origin}/article_(details)").respond(
         200, text="<h1>文章正文</h1>", headers={"Content-Type": "text/html; charset=utf-8"}
     )
     if pdf_available:
@@ -379,7 +383,7 @@ async def test_zssm_reads_bounded_message_links_via_tool(
     model_route = respx_mock.post("https://api.example.com/chat/completions").mock(side_effect=reply)
     async with app.test_matcher() as ctx:
         bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
-        event = fake_group_message_event_v11(message=Message(f"zssm {page} {page} {pdf} {ignored}"), message_id=541)
+        event = fake_group_message_event_v11(message=Message(f"zssm ({page}) {page}。{pdf} {ignored}"), message_id=541)
         ctx.receive_event(bot, event)
         ctx.should_call_send(
             event,
@@ -402,7 +406,7 @@ async def test_zssm_render_option_sends_markdown_image(
 ):
     """-r 将本次解释渲染成图片，并保持回复关系。"""
     rendered = b"\x89PNG\r\n\x1a\nrendered"
-    render_markdown = mocker.patch("src.plugins.llm.reply.try_render_markdown", return_value=rendered)
+    render_markdown = mocker.patch("src.plugins.llm.chat.reply.try_render_markdown", return_value=rendered)
     respx_mock.post("https://api.example.com/chat/completions").respond(
         200,
         json=make_chat_reply('{"output":"**图片解释**","keywords":[],"blocked":false}'),
@@ -427,8 +431,8 @@ async def test_zssm_render_option_sends_markdown_image(
 
 async def test_zssm_logs_provider_failure_as_warning(app: App, zssm_model, mocker, respx_mock: MockRouter):
     """模型服务报错时记录阶段和详情，但不输出异常堆栈。"""
-    from src.plugins.llm.model_support import ProviderError
     from src.plugins.llm.plugins.zssm import zssm_cmd
+    from src.plugins.llm.providers.support import ProviderError
 
     detail = "模型服务暂时无法处理请求"
     route = respx_mock.post("https://api.example.com/chat/completions").respond(
@@ -472,7 +476,7 @@ async def test_zssm_logs_unexpected_failure_as_error(app: App, zssm_model, mocke
     error = RuntimeError("unexpected")
     handler = mocker.Mock(log_id="abcd1234")
     handler.ask = mocker.AsyncMock(side_effect=error)
-    mocker.patch("src.plugins.llm.handler.LLMHandler", return_value=handler)
+    mocker.patch("src.plugins.llm.chat.handler.LLMHandler", return_value=handler)
     zssm_logger = mocker.patch("src.plugins.llm.plugins.zssm.logger")
 
     async with app.test_matcher() as ctx:
@@ -539,6 +543,109 @@ async def test_zssm_separates_reply_and_focus(app: App, respx_mock: MockRouter, 
     assert user_data["focus"] == "重点解释贝尔不等式"
 
 
+@pytest.mark.parametrize("current_text", ["Python GIL", ""])
+@respx.mock(assert_all_called=True)
+async def test_zssm_handles_empty_reply(app: App, respx_mock: MockRouter, zssm_model, current_text):
+    """空引用可以跳过，有其他文字时直接解释并注明引用为空。"""
+    from src.plugins.llm.plugins.zssm import zssm_cmd
+
+    reply = OneBotReply(
+        time=1,
+        message_type="group",
+        message_id=99,
+        real_id=99,
+        sender=Sender(user_id=20, nickname="群友"),
+        message=Message(),
+    )
+    notice = "引用的消息中没有可读取的文字或图片。"
+    route = None
+    if current_text:
+        route = respx_mock.post("https://api.example.com/chat/completions").respond(
+            200,
+            json=make_chat_reply('{"output":"文字解释"}'),
+        )
+        result = f"{notice}\n\n文字解释\n\n---\n模型　test-model  \n统计　5.1s · 输入 0 · 输出 0 · 缓存 0 · 共 0"
+    else:
+        result = f"{notice}请输入需要解释的内容"
+
+    async with app.test_matcher() as ctx:
+        bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
+        event = fake_group_message_event_v11(
+            message=Message(f"zssm {current_text}"),
+            message_id=542 if current_text else 543,
+            reply=reply,
+        )
+        ctx.receive_event(bot, event)
+        ctx.should_call_send(event, Message(MessageSegment.reply(event.message_id)) + result, True)
+        if not current_text:
+            ctx.should_finished(zssm_cmd)
+
+    if route is not None:
+        payload = json.loads(route.calls[0].request.content)
+        user_data = json.loads(payload["messages"][1]["content"])
+        assert user_data["target"] == current_text
+        assert user_data["focus"] == ""
+
+
+@pytest.mark.parametrize("remaining_input", ["text", "image", "none"])
+@respx.mock(assert_all_called=True)
+async def test_zssm_handles_unreadable_image(app: App, respx_mock: MockRouter, zssm_model, mocker, remaining_input):
+    """一张图片下载失败时说明图片位置，并继续解释可用的正文或图片。"""
+    from src.plugins.llm import data_source as group_config
+    from src.plugins.llm.config import ModelCapability
+    from src.plugins.llm.plugins.zssm import zssm_cmd
+    from src.plugins.llm.schemas import image_from_bytes
+
+    text = "Python GIL" if remaining_input == "text" else ""
+    message = Message(f"zssm {text} ") + MessageSegment.image("https://example.com/unavailable.png")
+    downloads: list[bytes | Exception | None] = [None]
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\nimage")
+    if remaining_input == "image":
+        model, _ = zssm_model
+        model.capabilities.add(ModelCapability.VISION)
+        message += MessageSegment.image("https://example.com/available.png")
+        downloads = [OSError("下载超时"), image.data]
+    fetch_image = mocker.patch("src.plugins.llm.plugins.zssm.data_source.image_fetch", side_effect=downloads)
+    read_config = mocker.spy(group_config, "_get_config")
+    select_vision = mocker.spy(group_config, "_resolve_zssm_vision_model_name")
+
+    route = None
+    if remaining_input == "none":
+        result = "解释失败：第 1 张图片读取失败"
+    else:
+        route = respx_mock.post("https://api.example.com/chat/completions").respond(
+            200,
+            json=make_chat_reply('{"output":"解释结果"}'),
+        )
+        result = (
+            "第 1 张图片读取失败。\n\n解释结果\n\n---\n模型　test-model  \n统计　5.1s · 输入 0 · 输出 0 · 缓存 0 · 共 0"
+        )
+
+    async with app.test_matcher() as ctx:
+        bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
+        event = fake_group_message_event_v11(message=message, message_id=544)
+        ctx.receive_event(bot, event)
+        ctx.should_call_send(event, Message(MessageSegment.reply(event.message_id)) + result, True)
+        if remaining_input == "none":
+            ctx.should_finished(zssm_cmd)
+
+    assert fetch_image.await_count == len(downloads)
+    read_config.assert_awaited_once_with("QQClient_10000")
+    select_vision.assert_not_called()
+    if route is not None:
+        payload = json.loads(route.calls[0].request.content)
+        content = payload["messages"][1]["content"]
+        if remaining_input == "image":
+            prompt, picture = content
+            assert picture["image_url"]["url"] == image.data_uri
+            user_data = json.loads(prompt["text"])
+            assert user_data["image_count"] == 1
+        else:
+            user_data = json.loads(content)
+            assert user_data["image_count"] == 0
+        assert user_data["target"] == text
+
+
 def test_explain_response_formatting(app: App):
     """结构化输出支持代码块、去重关键词和拒答。"""
     from src.plugins.llm.plugins.zssm.data_source import format_explain_response
@@ -552,13 +659,17 @@ def test_explain_response_formatting(app: App):
 
 
 def test_extract_urls(app: App):
-    """只提取消息里实际出现的 HTTP(S) 地址并去重。"""
+    """去除句末标点和未配对括号，保留网址内部的成对括号。"""
     from src.plugins.llm.plugins.zssm.data_source import extract_urls
 
+    wiki_page = "https://en.wikipedia.org/wiki/Mercury_(planet)"
+    full_width = "https://zh.wikipedia.org/wiki/水星（消歧义）"
+    nested = "https://example.com/wiki/Article_(Name_(alias))"
+    ipv6 = "https://[2606:4700:4700::1111]"
     assert extract_urls(
-        "查看 https://example.com/a?q=1。再看 https://example.com/b)",
-        "重复 https://example.com/a?q=1",
-    ) == ["https://example.com/a?q=1", "https://example.com/b"]
+        f"查看（{wiki_page}。再看【{full_width}】【{nested}】和 {ipv6}.",
+        f"重复 {wiki_page} 再看 https://example.com/b) 和 https://example.com/c(?",
+    ) == [wiki_page, full_width, nested, ipv6, "https://example.com/b", "https://example.com/c"]
 
 
 async def test_fetch_images_uses_multimodal_input(app: App, mocker):
@@ -571,8 +682,9 @@ async def test_fetch_images_uses_multimodal_input(app: App, mocker):
     png = b"\x89PNG\r\n\x1a\n" + b"test"
     event = mocker.Mock()
     log_info = mocker.patch("src.plugins.llm.plugins.zssm.data_source.logger.info")
-    contents = await fetch_images([Image(raw=png)], event, mocker.Mock(), {})
+    contents, issues = await fetch_images([Image(raw=png)], event, mocker.Mock(), {})
 
+    assert not issues
     assert len(contents) == 1
     assert contents[0].data == png
     assert contents[0].media_type == "image/png"
@@ -581,6 +693,10 @@ async def test_fetch_images_uses_multimodal_input(app: App, mocker):
     mocker.patch.object(plugin_config, "zssm_max_images", 1)
     with pytest.raises(ValueError, match="最多 1 张"):
         await fetch_images([Image(raw=png), Image(raw=png)], event, mocker.Mock(), {})
+
+    mocker.patch.object(plugin_config, "zssm_max_image_bytes", len(png) - 1)
+    with pytest.raises(ValueError, match=r"图片超过 .* MiB 限制"):
+        await fetch_images([Image(raw=png)], event, mocker.Mock(), {})
 
 
 @respx.mock(assert_all_called=True)
@@ -616,21 +732,65 @@ async def test_vision_model_describes_images(app: App, respx_mock: MockRouter, z
     assert picture["image_url"]["url"] == image.data_uri
 
 
-def test_model_capability_selects_single_or_two_stage_vision(app: App, mocker):
-    """多模态解释模型只调用一次，文本模型才选择独立视觉模型。"""
-    from src.plugins.llm.config import ModelConfig, plugin_config
-    from src.plugins.llm.plugins.zssm.data_source import resolve_vision_fallback
+@pytest.mark.parametrize("vision_allowed", [True, False])
+@respx.mock(assert_all_called=True)
+async def test_zssm_selects_only_group_vision_for_fallback(
+    app: App, respx_mock: MockRouter, zssm_model, mocker, vision_allowed
+):
+    """主模型仅支持文本时，从同一次群配置读取选择已启用的视觉模型。"""
+    from src.plugins.llm import data_source as group_config
+    from src.plugins.llm.config import ModelCapability, ModelConfig, plugin_config
+    from src.plugins.llm.plugins.zssm import zssm_cmd
+    from src.plugins.llm.schemas import image_from_bytes
 
-    multimodal = ModelConfig(name="multimodal", capabilities={"text", "vision"})
-    text = ModelConfig(name="text")
-    vision = ModelConfig(name="vision", capabilities={"vision"})
-    mocker.patch.object(plugin_config, "models", [multimodal, text, vision])
-    assert resolve_vision_fallback("multimodal", "vision", has_images=True) == ""
-    assert resolve_vision_fallback("text", "vision", has_images=True) == "vision"
-    assert resolve_vision_fallback("text", "vision", has_images=False) == ""
+    text_model, _ = zssm_model
+    vision = ModelConfig(
+        name="vision",
+        provider="openai_chat_completions",
+        base_url="https://vision.example.com",
+        api_key="sk-vision",
+        capabilities={ModelCapability.VISION},
+    )
+    mocker.patch.object(plugin_config, "models", [text_model, vision])
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\nimage")
+    mocker.patch("src.plugins.llm.plugins.zssm.data_source.image_fetch", return_value=image.data)
+    vision_route = text_route = None
+    if vision_allowed:
+        await group_config.set_available_model_names("QQClient_10000", ["test-model", "vision"])
+        mocker.patch("src.plugins.llm.chat.handler.perf_counter", side_effect=[10.0, 11.0, 12.0, 16.0])
+        vision_route = respx_mock.post("https://vision.example.com/chat/completions").respond(
+            200, json=make_chat_reply("蓝色方块", model="vision", usage=chat_usage(8, 6))
+        )
+        text_route = respx_mock.post("https://api.example.com/chat/completions").respond(
+            200, json=make_chat_reply('{"output":"图片解释"}', usage=chat_usage(10, 2))
+        )
+        result = "图片解释\n\n---\n模型　vision  \n　　　↳ test-model  \n统计　5.0s · 输入 18 · 输出 8 · 缓存 0 · 共 26"
+    else:
+        result = "解释失败：解释模型未声明 vision 能力，且本群没有已启用并声明 vision 能力的模型"
+    read_config = mocker.spy(group_config, "_get_config")
+    select_vision = mocker.spy(group_config, "_resolve_zssm_vision_model_name")
 
-    with pytest.raises(ValueError, match="本群没有已启用并声明 vision 能力的模型"):
-        resolve_vision_fallback("text", "", has_images=True)
+    async with app.test_matcher() as ctx:
+        bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
+        event = fake_group_message_event_v11(
+            message=Message("zssm ") + MessageSegment.image("https://example.com/available.png"), message_id=545
+        )
+        ctx.receive_event(bot, event)
+        ctx.should_call_send(event, Message(MessageSegment.reply(event.message_id)) + result, True)
+        if not vision_allowed:
+            ctx.should_finished(zssm_cmd)
+
+    read_config.assert_awaited_once_with("QQClient_10000")
+    select_vision.assert_called_once()
+    if vision_route is not None and text_route is not None:
+        vision_payload = json.loads(vision_route.calls[0].request.content)
+        assert "tools" not in vision_payload
+        picture = vision_payload["messages"][1]["content"][1]
+        assert picture["image_url"]["url"] == image.data_uri
+        text_payload = json.loads(text_route.calls[0].request.content)
+        text_prompt = json.loads(text_payload["messages"][1]["content"])
+        assert text_prompt["image_count"] == 1
+        assert text_prompt["image_descriptions"] == "蓝色方块"
 
 
 @pytest.mark.parametrize("address", ["192.168.1.10", "198.18.1.2"])
@@ -661,12 +821,31 @@ async def test_bundled_fetch_blocks_private_redirect(app: App, respx_mock: MockR
     resolve.assert_awaited_once_with("example.com")
 
 
+@respx.mock(assert_all_called=True)
+async def test_bundled_fetch_limits_download_size(app: App, respx_mock: MockRouter, mocker):
+    """消息链接的下载沿用网页读取工具的字节数上限。"""
+    from src.plugins.llm.config import plugin_config
+    from src.plugins.llm.plugins.zssm.data_source import message_link_tool
+
+    mocker.patch.object(plugin_config, "web_fetch_max_bytes", 32)
+    mocker.patch("pydantic_ai._ssrf.resolve_hostname", return_value=["93.184.216.34"])
+    route = respx_mock.get("https://93.184.216.34/article").respond(
+        200, content=b"x" * 33, headers={"Content-Type": "text/plain"}
+    )
+    url = "https://example.com/article"
+
+    assert await message_link_tool([url]).function() == [
+        {"url": url, "kind": "error", "content": "读取失败：网页无法读取"},
+    ]
+    assert route.call_count == 1
+
+
 def test_pdf_resource_text_extraction(app: App, mocker):
     """框架抓到的 PDF 按页数限制转成文本。"""
     from pydantic_ai.messages import BinaryContent
 
+    from src.plugins.llm.chat.content import extract_pdf_text
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.content import extract_pdf_text
 
     mocker.patch.object(plugin_config, "web_fetch_max_pdf_pages", 1)
     with pymupdf.open() as document:

@@ -63,10 +63,16 @@ def format_quota(model_name: str, result: QuotaResult) -> str:
     return "\n".join(lines)
 
 
+def _describe_unavailable_quota(model: ModelConfig) -> str:
+    if model.quota_config_error:
+        return f"额度配置无效：{model.quota_config_error}"
+    return "未配置额度查询"
+
+
 async def get_quota(model: ModelConfig) -> str:
     """根据模型配置选择 Provider 并查询额度。"""
     if model.quota is None:
-        raise QuotaError(f"模型 {model.name} 未配置额度查询")
+        raise QuotaError(f"模型 {model.name} {_describe_unavailable_quota(model)}")
     provider = QUOTA_PROVIDERS[model.quota.provider](model.quota, model)
     started_at = perf_counter()
     logger.info("LLM 额度查询开始（模型={}，provider={}）", model.name, model.quota.provider)
@@ -160,11 +166,12 @@ async def get_quotas(models: list[ModelConfig]) -> str:
     results: list[_BatchQuotaResult] = []
     for index, model in enumerate(models):
         if model.quota is None:
+            error = _describe_unavailable_quota(model)
             results.append(
                 _BatchQuotaResult(
                     model_name=model.name,
-                    display_key=("not-configured",),
-                    error="未配置额度查询",
+                    display_key=("quota-unavailable", error),
+                    error=error,
                 )
             )
             continue

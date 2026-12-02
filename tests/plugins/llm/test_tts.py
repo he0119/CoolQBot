@@ -20,8 +20,8 @@ def test_tts_management_uses_subcommands(app: App):
 
 async def test_text_to_speech_without_model_shows_valid_command(app: App, mocker):
     """未设置模型时提示可直接使用的设置命令"""
+    from src.plugins.llm.chat.tts import TTSError, text_to_speech
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.tts import TTSError, text_to_speech
 
     mocker.patch.object(plugin_config, "tts_base_url", "https://tts.example.com")
 
@@ -32,12 +32,12 @@ async def test_text_to_speech_without_model_shows_valid_command(app: App, mocker
 @respx.mock(assert_all_called=True)
 async def test_text_to_speech_logs_metadata_without_content(app: App, respx_mock: MockRouter, mocker):
     """TTS 日志记录模型、长度和音频大小，不记录正文、令牌或音频 URL。"""
+    from src.plugins.llm.chat.tts import text_to_speech
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.tts import text_to_speech
 
     mocker.patch.object(plugin_config, "tts_base_url", "https://tts.example.com")
     mocker.patch.object(plugin_config, "tts_access_token", "secret-token")
-    logger_info = mocker.patch("src.plugins.llm.tts.logger.info")
+    logger_info = mocker.patch("src.plugins.llm.chat.tts.logger.info")
     respx_mock.post("https://tts.example.com/infer_single").mock(
         return_value=httpx.Response(
             200,

@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+from asyncio import Lock
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from nonebot.log import logger
 from pydantic_ai import RunContext, ToolReturn
 
-from ..image_requirements import ImageRequirements
-from ..image_service import select_image_task
-from ..model_support import ProviderError
-from . import ToolContext
+from ..providers.support import ProviderError
+from ..tools import ToolContext
+from .requirements import ImageRequirements
+from .service import select_image_task
 
 if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryImage
@@ -34,20 +35,29 @@ class ImageToolTurn:
     attempted: bool = False
     result: ImageResult | None = None
     error: ProviderError | None = None
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
     async def run(self, prompt: str, *, use_reference: bool) -> ImageResult:
-        if self.attempted:
-            raise ProviderError("本轮绘图次数已用完，不会再次生成")
-        # 在等待群配置或外部接口前占用本轮次数，防止并行重复出图。
-        self.attempted = True
+        async with self._lock:
+            if self.attempted:
+                raise ProviderError("本轮绘图次数已用完，不会再次生成")
+            try:
+                if not prompt.strip():
+                    raise ProviderError("请提供绘图描述")
+                references = self.attachments if use_reference else None
+                if use_reference and not references:
+                    raise ProviderError("本轮没有可用于改图的参考图")
+                requirements = self.options.requirements.with_prompt(prompt)
+                task = await select_image_task(
+                    self.session_id, requirements, selected_name=self.options.model_name, references=bool(references)
+                )
+            except ProviderError as error:
+                self.error = error
+                raise
+            # 选模成功后再占用次数，并在请求前释放锁。
+            self.attempted = True
+            self.error = None
         try:
-            references = self.attachments if use_reference else None
-            if use_reference and not references:
-                raise ProviderError("本轮没有可用于改图的参考图")
-            requirements = self.options.requirements.with_prompt(prompt)
-            task = await select_image_task(
-                self.session_id, requirements, selected_name=self.options.model_name, references=bool(references)
-            )
             self.result, _ = await task.run(prompt, session_affinity=self.session_affinity, images=references)
         except ProviderError as error:
             self.error = error

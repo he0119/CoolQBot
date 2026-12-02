@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from math import gcd
 from typing import TYPE_CHECKING
 
-from .model_support import ProviderError
+from ..providers.support import ProviderError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -25,12 +25,29 @@ _QUOTED_TEXT = re.compile(
     r'|"(?:\\.|[^"\\])*"'
     r"|(?<![A-Za-z0-9])'(?:\\.|[^'\\])*'(?![A-Za-z0-9])"
 )
-_CLAUSE_BREAK = re.compile(r"[,，；;。！？!?\n]|但是|不过|而是|(?<!不)但|\b(?:but|instead)\b", re.IGNORECASE)
+_CLAUSE_BREAK = re.compile(r"([,，；;。！？!?\n]|但是|不过|而是|(?<!不)但|\b(?:but|instead)\b)", re.IGNORECASE)
 _LITERAL_PREFIX = re.compile(
-    r"(?:写[着上]|印[着上]|刻[着上]|标[着上]|显示(?:着|为)?|(?:时间|时刻)(?:为|是)?|"
+    r"(?:写[着上有]|印[着上有]|刻[着上有]|标[着上有]|显示(?:着|为)?|(?:时间|时刻)(?:为|是)?|"
     r"\b(?:reads?|says?|displaying|showing)\b)\s*[:：]?\s*$",
     re.IGNORECASE,
 )
+_CONTEXT_CUE = re.compile(
+    r"(?P<content>(?:支持|兼容)(?:\s*(?:导出|输出|生成|转(?:换)?[成为]))?|包含|包括|列出|标注|标明|展示|介绍|比较|"
+    r"对比(?!\s*(?:海报|图|表|教程))|(?:画面|图|海报|背景|界面|屏幕)(?:中|里|内|上)|背景(?:加上|加入)|"
+    r"(?:里|上|左|右)面(?:有|放|画)?|\b(?:supports?|compatible with|compare|compares|shows?|showing|includes?)\b)"
+    r"|(?P<output>导出|输出|另存为|保存[成为]|改(?:用|[成为])|(?:成图|成品)(?:的)?(?:尺寸|格式|宽高比|比例|帧数)|"
+    r"\b(?:export|output|save as|render as)\b)",
+    re.IGNORECASE,
+)
+_REQUIREMENT_JOIN = re.compile(
+    r"\s*(?:格式|像素|px)?(?:\s*(?:[,，、/／]|或者?|和|与|以及|及|\b(?:and|or|vs)\b\.?))+\s*", re.IGNORECASE
+)
+_CONTENT_SUFFIX = re.compile(
+    r"\s*(?:格式|像素|px)?\s*(?:的\s*)?(?:文件(?:的)?(?:图标|扩展名)|字样|文字|标签|选项|按钮|对比|示例|"
+    r"显示器|屏幕|电视|\b(?:file icons?|labels?|text|comparisons?|monitors?|screens?)\b)",
+    re.IGNORECASE,
+)
+_CONTENT_LIST_SUFFIX = re.compile(r"\s*(?:的\s*)?(?:图标|标识|\bicons?\b)", re.IGNORECASE)
 _FORMAT_HINT = re.compile(r"(?<![A-Za-z0-9])(?:GIF|PNG|JPE?G|WebP)(?![A-Za-z0-9])", re.IGNORECASE)
 _ANIMATION_HINT = re.compile(
     r"动图|动态(?!\s*的?\s*(?:感|光影|姿势|构图|镜头|视角|效果|文字|模糊|线条))|\banimated\b",
@@ -66,14 +83,31 @@ _FRAME_ERROR = "官方 GIF 帧数必须是 2 至 16 之间的整数"
 def _output_text(prompt: str) -> str:
     # 否定的规格作用到分隔符或转折词之前。例如，「不要做成 GIF 动图，但输出 PNG」。
     clauses = _CLAUSE_BREAK.split(_QUOTED_TEXT.sub(" ", prompt))
-    return "。".join(_NEGATED_REQUIREMENT.split(clause, maxsplit=1)[0] for clause in clauses)
+    clauses[::2] = [_NEGATED_REQUIREMENT.split(clause, maxsplit=1)[0] for clause in clauses[::2]]
+    return "".join(clauses)
 
 
 def _output_matches(pattern: re.Pattern[str], prompt: str) -> Iterator[re.Match[str]]:
+    # 连接词两侧的规格可共用说明，如「支持 PNG 和 JPEG」或「输出 PNG 和 JPEG」。
+    groups: list[list[re.Match[str]]] = []
     for match in pattern.finditer(prompt):
-        prefix = prompt[max(0, match.start() - 24) : match.start()]
-        if not _LITERAL_PREFIX.search(prefix):
-            yield match
+        if groups and _REQUIREMENT_JOIN.fullmatch(prompt, groups[-1][-1].end(), match.start()):
+            groups[-1].append(match)
+        else:
+            groups.append([match])
+    for group in groups:
+        prefix = _CLAUSE_BREAK.split(prompt[: group[0].start()])[-1]
+        if _LITERAL_PREFIX.search(prefix):
+            continue
+        cues = list(_CONTEXT_CUE.finditer(prefix))
+        cue = cues[-1] if cues else None
+        if cue and cue.lastgroup == "content" and "的" not in prefix[cue.end() :]:
+            continue
+        if not cue or cue.lastgroup != "output":
+            suffix = prompt[group[-1].end() :]
+            if _CONTENT_SUFFIX.match(suffix) or (len(group) > 1 and _CONTENT_LIST_SUFFIX.match(suffix)):
+                continue
+        yield from group
 
 
 def _infer_format(prompt: str) -> str:

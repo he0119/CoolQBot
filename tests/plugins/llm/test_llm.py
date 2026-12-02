@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from io import BytesIO
 from itertools import count
 from typing import Any
 from unittest.mock import call
@@ -13,6 +14,7 @@ import respx
 from nonebot import get_adapter
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message
 from nonebug import App
+from PIL import Image as PILImage
 from pydantic_ai import Tool
 from respx import MockRouter
 
@@ -24,6 +26,12 @@ from tests.plugins.llm.test_providers import (
     make_responses_reply,
     sse_response,
 )
+
+
+def _attachment(image_format: str = "PNG") -> bytes:
+    image_file = BytesIO()
+    PILImage.new("RGB", (2, 2)).save(image_file, format=image_format)
+    return image_file.getvalue()
 
 
 @pytest.fixture
@@ -38,11 +46,10 @@ def mock_models(mocker):
         api_key="sk-test",
     )
     mocker.patch.object(plugin_config, "models", [config])
-    for module in ("dialogue", "management"):
-        mocker.patch(f"src.plugins.llm.{module}.get_available_model_names", return_value=["test-model"])
-    mocker.patch("src.plugins.llm.dialogue.get_model_name", return_value="test-model")
-    mocker.patch("src.plugins.llm.handler.perf_counter", side_effect=count(10.0, 5.1))
-    reaction = mocker.patch("src.plugins.llm.dialogue.send_reaction")
+    mocker.patch("src.plugins.llm.chat.command.get_available_model_names", return_value=["test-model"])
+    mocker.patch("src.plugins.llm.chat.command.get_model_name", return_value="test-model")
+    mocker.patch("src.plugins.llm.chat.handler.perf_counter", side_effect=count(10.0, 5.1))
+    reaction = mocker.patch("src.plugins.llm.chat.command.send_reaction")
     return config, reaction
 
 
@@ -56,7 +63,7 @@ def weather_tool(mocker):
 
     tool = Tool(get_weather, description="查询天气")
     mocker.patch(
-        "src.plugins.llm.handler.collect_tools",
+        "src.plugins.llm.chat.handler.collect_tools",
         side_effect=lambda *, enable_tools, allow_image: [tool] if enable_tools else [],
     )
     return queried
@@ -101,7 +108,7 @@ def test_reply_context_describes_image_ownership(
     expected: str,
 ):
     """图片归属说明覆盖当前消息独有及双方均有图片的情况。"""
-    from src.plugins.llm.content import format_reply_context
+    from src.plugins.llm.chat.content import format_reply_context
 
     result = format_reply_context(
         "当前消息",
@@ -115,7 +122,7 @@ def test_reply_context_describes_image_ownership(
 
 def test_reply_context_defines_reply_target_without_negative_constraints(app: App):
     """自指问题使用明确的回复对象关系，不再加入诱发元分析的否定指令。"""
-    from src.plugins.llm.content import format_reply_context
+    from src.plugins.llm.chat.content import format_reply_context
 
     result = format_reply_context(
         "我回复了什么？",
@@ -132,7 +139,7 @@ def test_reply_context_defines_reply_target_without_negative_constraints(app: Ap
 
 def test_session_affinity_is_per_conversation(app: App, mock_models):
     """每个 LLM 对话上下文使用独立的随机亲和键"""
-    from src.plugins.llm.handler import LLMHandler
+    from src.plugins.llm.chat.handler import LLMHandler
 
     first = LLMHandler("test-model")
     second = LLMHandler("test-model")
@@ -144,25 +151,25 @@ def test_session_affinity_is_per_conversation(app: App, mock_models):
 
 def test_extract_context_reply_keeps_message_id(app: App, mocker):
     """续聊消息保留消息 ID 与下载图片所需的事件上下文。"""
-    from src.plugins.llm.content import extract_follow_up
+    from src.plugins.llm.chat.content import extract_follow_up
 
     event = fake_group_message_event_v11(message=Message("继续聊"), message_id=42)
     bot = mocker.Mock()
     state = {}
     message = mocker.Mock()
-    message_of = mocker.patch("src.plugins.llm.dialogue.UniMessage.of", return_value=message)
-    get_message_id = mocker.patch("src.plugins.llm.content.get_message_id", return_value="42")
+    message_of = mocker.patch("src.plugins.llm.chat.command.UniMessage.of", return_value=message)
+    get_message_id = mocker.patch("src.plugins.llm.chat.content.get_message_id", return_value="42")
 
     result = extract_follow_up(event, bot, state)
 
     assert result == (message, "42", event, bot, state)
     message_of.assert_called_once_with(event.get_message(), bot=bot)
-    get_message_id.assert_called_once_with(event)
+    get_message_id.assert_called_once_with(event, bot)
 
 
 async def test_context_reply_reacts_to_current_message(app: App, mocker):
     """多轮续聊把当前消息 ID 传给模型响应流程"""
-    from src.plugins.llm.dialogue import _handle_with_context, chat_cmd
+    from src.plugins.llm.chat.command import _handle_with_context
 
     class StopConversation(Exception):
         pass
@@ -171,7 +178,7 @@ async def test_context_reply_reacts_to_current_message(app: App, mocker):
     handler.send = mocker.AsyncMock()
     first_completion = object()
     ask = mocker.patch(
-        "src.plugins.llm.dialogue._ask",
+        "src.plugins.llm.chat.command._ask",
         side_effect=[first_completion, StopConversation],
     )
     mocker.patch(
@@ -179,8 +186,8 @@ async def test_context_reply_reacts_to_current_message(app: App, mocker):
         return_value=(
             mocker.Mock(extract_plain_text=mocker.Mock(return_value="继续聊"), get=mocker.Mock(return_value=[])),
             "42",
-            mocker.Mock(),
-            mocker.Mock(),
+            fake_group_message_event_v11(message=Message()),
+            Bot(get_adapter(Adapter), "123456"),
             {},
         ),
     )
@@ -189,8 +196,8 @@ async def test_context_reply_reacts_to_current_message(app: App, mocker):
         await _handle_with_context(mocker.Mock(handler=handler, sender=mocker.Mock(send=handler.send)), "开始", None)
 
     assert ask.await_args_list == [
-        call(handler, "开始", None, message_id=None, finish_matcher=chat_cmd),
-        call(handler, "继续聊", None, message_id="42", finish_matcher=chat_cmd),
+        call(handler, "开始", None, message_id=None),
+        call(handler, "继续聊", None, message_id="42"),
     ]
     handler.send.assert_awaited_once_with(first_completion, reply_to=False)
 
@@ -200,37 +207,86 @@ async def test_context_reply_supports_images(app: App, mocker, reply_text: str):
     """多轮续聊保留仅图片和图文混合消息中的图片。"""
     from nonebot_plugin_alconna import Image, UniMessage
 
-    from src.plugins.llm.dialogue import _handle_with_context, chat_cmd
+    from src.plugins.llm.chat.command import _handle_with_context
 
     class StopConversation(Exception):
         pass
 
-    png = b"\x89PNG\r\n\x1a\n" + b"test"
+    png = _attachment()
     reply = UniMessage.text(reply_text) + Image(raw=png)
-    reply_event = mocker.Mock()
-    reply_bot = mocker.Mock()
+    reply_event = fake_group_message_event_v11(message=Message())
+    reply_bot = Bot(get_adapter(Adapter), "123456")
     reply_state = {}
     handler = mocker.Mock()
     handler.send = mocker.AsyncMock()
     first_completion = object()
-    ask = mocker.patch("src.plugins.llm.dialogue._ask", side_effect=[first_completion, StopConversation])
+    ask = mocker.patch("src.plugins.llm.chat.command._ask", side_effect=[first_completion, StopConversation])
     mocker.patch(
         "nonebot_plugin_waiter.prompt",
         return_value=(reply, "42", reply_event, reply_bot, reply_state),
     )
-    image_fetch = mocker.patch("src.plugins.llm.content.image_fetch", return_value=png)
+    image_fetch = mocker.patch("src.plugins.llm.chat.content.image_fetch", return_value=png)
 
     with pytest.raises(StopConversation):
         await _handle_with_context(mocker.Mock(handler=handler, sender=mocker.Mock(send=handler.send)), "开始", None)
 
-    assert ask.await_args_list[0] == call(handler, "开始", None, message_id=None, finish_matcher=chat_cmd)
+    assert ask.await_args_list[0] == call(handler, "开始", None, message_id=None)
     assert ask.await_args_list[1].args[:2] == (handler, reply_text)
     images = ask.await_args_list[1].args[2]
     assert len(images) == 1
     assert images[0].data == png
-    assert ask.await_args_list[1].kwargs == {"message_id": "42", "finish_matcher": chat_cmd}
+    assert ask.await_args_list[1].kwargs == {"message_id": "42"}
     image_fetch.assert_awaited_once_with(reply_event, reply_bot, reply_state, reply.get(Image)[0])
     handler.send.assert_awaited_once_with(first_completion, reply_to=False)
+
+
+async def test_chat_continues_after_bad_attachment_and_failed_request(app: App, mock_models, mocker, respx_mock):
+    from nonebot_plugin_alconna import Image, UniMessage
+
+    from src.plugins.llm import chat_cmd
+
+    send = mocker.patch.object(UniMessage, "send", autospec=True)
+    mocker.patch("src.plugins.llm.chat.content.image_fetch", side_effect=OSError("图片下载超时"))
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        side_effect=[
+            _chat_wire_reply(content="已经记住"),
+            httpx.Response(400, json={"error": {"message": "本轮请求失败"}}),
+            _chat_wire_reply(content="继续回答"),
+        ]
+    )
+    async with app.test_matcher(chat_cmd) as ctx:
+        bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter), self_id="123456")
+        event = fake_group_message_event_v11(message=Message("/chat -c 初次提问"))
+        follow_ups = [
+            UniMessage(Image(id="missing")),
+            UniMessage.text("失败的问题"),
+            UniMessage.text("新问题"),
+            UniMessage.text("结束"),
+        ]
+        wait = mocker.patch(
+            "nonebot_plugin_waiter.prompt",
+            side_effect=[(text, str(index), event, bot, {}) for index, text in enumerate(follow_ups, start=42)],
+        )
+        ctx.receive_event(bot, event)
+        ctx.should_finished(chat_cmd)
+
+    assert wait.await_count == 4
+    assert route.call_count == 3
+    first, failed, recovered = [json.loads(call.request.content)["messages"] for call in route.calls]
+    assert failed[-1] == {"role": "user", "content": "失败的问题"}
+    assert recovered == [
+        *first,
+        {"role": "assistant", "content": "已经记住"},
+        {"role": "user", "content": "新问题"},
+    ]
+    (first_reply, attachment_error, request_error, answer, ended) = send.await_args_list
+    assert "已经记住" in first_reply.args[0].extract_plain_text()
+    assert attachment_error.args[0].extract_plain_text() == "本次消息有 1 张图片读取失败"
+    assert attachment_error.kwargs["reply_to"] == "42"
+    assert request_error.args[0].extract_plain_text() == "调用失败：本轮请求失败"
+    assert request_error.kwargs["reply_to"] == "43"
+    assert "继续回答" in answer.args[0].extract_plain_text()
+    assert ended.args[0].extract_plain_text() == "已结束对话"
 
 
 @pytest.mark.asyncio
@@ -436,9 +492,9 @@ async def test_chat_and_agent_share_structured_reply_context(
     from nonebot.adapters.onebot.v11.event import Reply, Sender
 
     from src.plugins.llm import chat_cmd
-    from src.plugins.llm.dialogue import ImageOptions
+    from src.plugins.llm.chat.command import ImageOptions
 
-    png = b"\x89PNG\r\n\x1a\n" + b"test"
+    png = _attachment()
     reply = Reply(
         time=1,
         message_type="group",
@@ -451,11 +507,11 @@ async def test_chat_and_agent_share_structured_reply_context(
     handler.send = mocker.AsyncMock()
     completion = object()
     create_handler = mocker.patch(
-        "src.plugins.llm.dialogue._create_dialogue",
+        "src.plugins.llm.chat.command._create_dialogue",
         return_value=mocker.Mock(handler=handler, sender=mocker.Mock(send=handler.send)),
     )
-    ask = mocker.patch("src.plugins.llm.dialogue._ask", return_value=completion)
-    fetch_image = mocker.patch("src.plugins.llm.content.image_fetch", return_value=png)
+    ask = mocker.patch("src.plugins.llm.chat.command._ask", return_value=completion)
+    fetch_image = mocker.patch("src.plugins.llm.chat.content.image_fetch", return_value=png)
 
     async with app.test_matcher(chat_cmd) as ctx:
         adapter = get_adapter(Adapter)
@@ -488,14 +544,15 @@ async def test_chat_and_agent_share_structured_reply_context(
     images = ask.await_args.args[2]
     assert len(images) == 1
     assert images[0].data == png
-    assert ask.await_args.kwargs == {"finish_matcher": chat_cmd}
     fetch_image.assert_awaited_once()
     handler.send.assert_awaited_once_with(completion)
 
 
-async def test_chat_reports_reply_without_content(app: App, mock_models):
-    """存在回复关系但平台未提供原消息时给出明确提示。"""
+@pytest.mark.parametrize("supplement", ["", "解释原理"])
+async def test_chat_reports_reply_without_content(app: App, mock_models, mocker, supplement: str):
+    """平台未提供引用消息时仍保留当前可用的正文。"""
     from nonebot.adapters.onebot.v11.event import Reply, Sender
+    from nonebot_plugin_alconna import UniMessage
 
     from src.plugins.llm import chat_cmd
 
@@ -507,19 +564,86 @@ async def test_chat_reports_reply_without_content(app: App, mock_models):
         sender=Sender(user_id=20, nickname="群友"),
         message=Message(),
     )
+    handler = mocker.Mock()
+    sender = mocker.Mock(send=mocker.AsyncMock())
+    mocker.patch(
+        "src.plugins.llm.chat.command._create_dialogue", return_value=mocker.Mock(handler=handler, sender=sender)
+    )
+    ask = mocker.patch("src.plugins.llm.chat.command._ask", return_value=object())
+    send = mocker.patch.object(UniMessage, "send", autospec=True)
     async with app.test_matcher(chat_cmd) as ctx:
         adapter = get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter, self_id="123456")
         event = fake_group_message_event_v11(
             self_id=123456,
             message_id=42,
-            message=Message("/chat 这句话什么意思？"),
+            message=Message(f"/chat {supplement}"),
             reply=reply,
         )
 
         ctx.receive_event(bot, event)
-        ctx.should_call_send(event, "上一条消息内容为空", True, at_sender=True)
-        ctx.should_finished(chat_cmd)
+        if not supplement:
+            ctx.should_call_send(event, "上一条消息内容为空", True, at_sender=True)
+            ctx.should_finished(chat_cmd)
+
+    if supplement:
+        ask.assert_awaited_once_with(handler, supplement, None)
+        assert send.await_args.args[0].extract_plain_text() == "上一条消息内容为空。将继续使用已读取的内容。"
+        assert send.await_args.kwargs["reply_to"] == "42"
+    else:
+        ask.assert_not_awaited()
+        send.assert_not_awaited()
+
+
+async def test_chat_counts_only_readable_current_and_quoted_images(app: App, mock_models, mocker):
+    from nonebot.adapters.onebot.v11 import MessageSegment
+    from nonebot.adapters.onebot.v11.event import Reply, Sender
+    from nonebot_plugin_alconna import UniMessage
+
+    from src.plugins.llm import chat_cmd
+
+    current_image = _attachment()
+    quoted_image = _attachment("JPEG")
+    reply = Reply(
+        time=1,
+        message_type="group",
+        message_id=99,
+        real_id=99,
+        sender=Sender(user_id=20, nickname="群友"),
+        message=Message("原文") + MessageSegment.image("missing.png") + MessageSegment.image("quoted.jpg"),
+    )
+    mocker.patch(
+        "src.plugins.llm.chat.content.image_fetch",
+        side_effect=[current_image[:16], current_image, OSError("图片下载超时"), quoted_image],
+    )
+    mocker.patch(
+        "src.plugins.llm.chat.command._create_dialogue",
+        return_value=mocker.Mock(sender=mocker.Mock(send=mocker.AsyncMock())),
+    )
+    ask = mocker.patch("src.plugins.llm.chat.command._ask", return_value=object())
+    send = mocker.patch.object(UniMessage, "send", autospec=True)
+    async with app.test_matcher(chat_cmd) as ctx:
+        bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter), self_id="123456")
+        event = fake_group_message_event_v11(
+            self_id=123456,
+            message_id=42,
+            message=Message("/chat 查看这两条消息")
+            + MessageSegment.image("bad.png")
+            + MessageSegment.image("current.png"),
+            reply=reply,
+        )
+        ctx.receive_event(bot, event)
+
+    ask.assert_awaited_once()
+    _, text, images = ask.await_args.args
+    assert "【用户正在回复或引用的消息】\n原文" in text
+    assert "【用户本次发送的消息】\n查看这两条消息" in text
+    assert text.endswith("随请求提供的前 1 张图片属于用户本次发送的消息，后 1 张属于用户正在回复或引用的消息。")
+    assert [image.data for image in images] == [current_image, quoted_image]
+    assert send.await_args.args[0].extract_plain_text() == (
+        "本次消息有 1 张图片读取失败。引用消息有 1 张图片读取失败。将继续使用已读取的内容。"
+    )
+    assert send.await_args.kwargs["reply_to"] == "42"
 
 
 @pytest.mark.parametrize(
@@ -537,7 +661,7 @@ async def test_chat_reply_without_supplement_uses_replied_message_as_request(
     from nonebot.adapters.onebot.v11.event import Reply, Sender
 
     from src.plugins.llm import chat_cmd
-    from src.plugins.llm.dialogue import ImageOptions
+    from src.plugins.llm.chat.command import ImageOptions
 
     reply = Reply(
         time=1,
@@ -551,10 +675,10 @@ async def test_chat_reply_without_supplement_uses_replied_message_as_request(
     handler.send = mocker.AsyncMock()
     completion = object()
     create_handler = mocker.patch(
-        "src.plugins.llm.dialogue._create_dialogue",
+        "src.plugins.llm.chat.command._create_dialogue",
         return_value=mocker.Mock(handler=handler, sender=mocker.Mock(send=handler.send)),
     )
-    ask = mocker.patch("src.plugins.llm.dialogue._ask", return_value=completion)
+    ask = mocker.patch("src.plugins.llm.chat.command._ask", return_value=completion)
 
     async with app.test_matcher(chat_cmd) as ctx:
         adapter = get_adapter(Adapter)
@@ -577,23 +701,23 @@ async def test_chat_reply_without_supplement_uses_replied_message_as_request(
         allow_image=False,
         image_options=ImageOptions(),
     )
-    ask.assert_awaited_once_with(handler, "测试协议啊", None, finish_matcher=chat_cmd)
+    ask.assert_awaited_once_with(handler, "测试协议啊", None)
     handler.send.assert_awaited_once_with(completion)
 
 
 async def test_llm_group_mention_uses_default_chat_flow(app: App, mock_models, mocker):
     """群聊明确 @ 机器人时复用默认模型与标准问答流程。"""
     from src.plugins.llm import llm_mention
-    from src.plugins.llm.dialogue import ImageOptions
+    from src.plugins.llm.chat.command import ImageOptions
 
     handler = mocker.Mock()
     handler.send = mocker.AsyncMock()
     completion = object()
     create_handler = mocker.patch(
-        "src.plugins.llm.dialogue._create_dialogue",
+        "src.plugins.llm.chat.command._create_dialogue",
         return_value=mocker.Mock(handler=handler, sender=mocker.Mock(send=handler.send)),
     )
-    ask = mocker.patch("src.plugins.llm.dialogue._ask", return_value=completion)
+    ask = mocker.patch("src.plugins.llm.chat.command._ask", return_value=completion)
     async with app.test_matcher(llm_mention) as ctx:
         adapter = get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter, self_id="123456")
@@ -622,14 +746,14 @@ async def test_llm_group_mention_uses_default_chat_flow(app: App, mock_models, m
 async def test_llm_group_mention_supports_chat_options(app: App, mock_models, mocker):
     """@ 对话支持按次启用 agent 及常用对话选项。"""
     from src.plugins.llm import llm_mention
-    from src.plugins.llm.dialogue import ImageOptions
+    from src.plugins.llm.chat.command import ImageOptions
 
     handler = mocker.Mock()
     create_handler = mocker.patch(
-        "src.plugins.llm.dialogue._create_dialogue",
+        "src.plugins.llm.chat.command._create_dialogue",
         return_value=mocker.Mock(handler=handler, sender=mocker.Mock(send=handler.send)),
     )
-    handle_with_context = mocker.patch("src.plugins.llm.dialogue._handle_with_context")
+    handle_with_context = mocker.patch("src.plugins.llm.chat.command._handle_with_context")
     async with app.test_matcher(llm_mention) as ctx:
         adapter = get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter, self_id="123456")
@@ -672,10 +796,10 @@ async def test_llm_group_mention_labels_replied_text(app: App, mock_models, mock
     handler.send = mocker.AsyncMock()
     completion = object()
     mocker.patch(
-        "src.plugins.llm.dialogue._create_dialogue",
+        "src.plugins.llm.chat.command._create_dialogue",
         return_value=mocker.Mock(handler=handler, sender=mocker.Mock(send=handler.send)),
     )
-    ask = mocker.patch("src.plugins.llm.dialogue._ask", return_value=completion)
+    ask = mocker.patch("src.plugins.llm.chat.command._ask", return_value=completion)
 
     async with app.test_matcher(llm_mention) as ctx:
         adapter = get_adapter(Adapter)
@@ -721,10 +845,10 @@ async def test_llm_group_mention_reply_without_supplement_uses_replied_message(
     handler.send = mocker.AsyncMock()
     completion = object()
     mocker.patch(
-        "src.plugins.llm.dialogue._create_dialogue",
+        "src.plugins.llm.chat.command._create_dialogue",
         return_value=mocker.Mock(handler=handler, sender=mocker.Mock(send=handler.send)),
     )
-    ask = mocker.patch("src.plugins.llm.dialogue._ask", return_value=completion)
+    ask = mocker.patch("src.plugins.llm.chat.command._ask", return_value=completion)
 
     async with app.test_matcher(llm_mention) as ctx:
         adapter = get_adapter(Adapter)
@@ -750,7 +874,7 @@ async def test_llm_group_mention_reply_only_image_uses_image_as_request(app: App
 
     from src.plugins.llm import llm_mention
 
-    png = b"\x89PNG\r\n\x1a\n" + b"test"
+    png = _attachment()
     reply = Reply(
         time=1,
         message_type="group",
@@ -763,11 +887,11 @@ async def test_llm_group_mention_reply_only_image_uses_image_as_request(app: App
     handler.send = mocker.AsyncMock()
     completion = object()
     mocker.patch(
-        "src.plugins.llm.dialogue._create_dialogue",
+        "src.plugins.llm.chat.command._create_dialogue",
         return_value=mocker.Mock(handler=handler, sender=mocker.Mock(send=handler.send)),
     )
-    ask = mocker.patch("src.plugins.llm.dialogue._ask", return_value=completion)
-    image_fetch = mocker.patch("src.plugins.llm.content.image_fetch", return_value=png)
+    ask = mocker.patch("src.plugins.llm.chat.command._ask", return_value=completion)
+    image_fetch = mocker.patch("src.plugins.llm.chat.content.image_fetch", return_value=png)
 
     async with app.test_matcher(llm_mention) as ctx:
         adapter = get_adapter(Adapter)
@@ -793,13 +917,13 @@ async def test_llm_group_mention_reply_only_image_uses_image_as_request(app: App
 
 
 async def test_llm_group_mention_merges_replied_image(app: App, mock_models, mocker):
-    """@ 对话通过 Alconna 的回复扩展读取被回复消息中的图片。"""
+    """@ 对话会读取被回复消息中的图片。"""
     from nonebot.adapters.onebot.v11 import MessageSegment
     from nonebot.adapters.onebot.v11.event import Reply, Sender
 
     from src.plugins.llm import llm_mention
 
-    png = b"\x89PNG\r\n\x1a\n" + b"test"
+    png = _attachment()
     reply = Reply(
         time=1,
         message_type="group",
@@ -812,11 +936,11 @@ async def test_llm_group_mention_merges_replied_image(app: App, mock_models, moc
     handler.send = mocker.AsyncMock()
     completion = object()
     mocker.patch(
-        "src.plugins.llm.dialogue._create_dialogue",
+        "src.plugins.llm.chat.command._create_dialogue",
         return_value=mocker.Mock(handler=handler, sender=mocker.Mock(send=handler.send)),
     )
-    ask = mocker.patch("src.plugins.llm.dialogue._ask", return_value=completion)
-    fetch_image = mocker.patch("src.plugins.llm.content.image_fetch", return_value=png)
+    ask = mocker.patch("src.plugins.llm.chat.command._ask", return_value=completion)
+    fetch_image = mocker.patch("src.plugins.llm.chat.content.image_fetch", return_value=png)
 
     async with app.test_matcher(llm_mention) as ctx:
         adapter = get_adapter(Adapter)
@@ -848,8 +972,8 @@ async def test_llm_group_mention_merges_replied_image(app: App, mock_models, moc
 
 async def test_create_handler_prefers_markdown_unless_render_is_explicit(app: App, mock_models, mocker):
     """全局 Markdown 偏好生效，但显式 -r 仍强制渲染图片。"""
+    from src.plugins.llm.chat.command import _create_dialogue
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.dialogue import _create_dialogue
 
     mocker.patch.object(plugin_config, "prefer_markdown", True)
     mocker.patch.object(plugin_config, "md_to_pic", False)
@@ -1001,8 +1125,9 @@ async def test_llm_mention_ignores_commands(app: App, mock_models, mocker):
         ctx.should_not_pass_rule(llm_mention)
 
 
-async def test_llm_mention_allows_plain_text_with_empty_command_start(app: App, mock_models, mocker):
-    """空命令前缀不应导致所有快捷对话都被过滤。"""
+@pytest.mark.parametrize("text", ["你好", "/usr/bin/python 在哪里？"])
+async def test_llm_mention_allows_plain_text_with_empty_command_start(app: App, mock_models, mocker, text: str):
+    """空前缀和斜杠开头的普通文本都能进入快捷对话。"""
     import nonebot
 
     from src.plugins.llm import llm_mention
@@ -1011,23 +1136,23 @@ async def test_llm_mention_allows_plain_text_with_empty_command_start(app: App, 
     handler = mocker.Mock()
     handler.send = mocker.AsyncMock()
     create_handler = mocker.patch(
-        "src.plugins.llm.dialogue._create_dialogue",
+        "src.plugins.llm.chat.command._create_dialogue",
         return_value=mocker.Mock(handler=handler, sender=mocker.Mock(send=handler.send)),
     )
-    ask = mocker.patch("src.plugins.llm.dialogue._ask", return_value=object())
+    ask = mocker.patch("src.plugins.llm.chat.command._ask", return_value=object())
     async with app.test_matcher(llm_mention) as ctx:
         adapter = get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter, self_id="123456")
         event = fake_group_message_event_v11(
             self_id=123456,
-            message=Message("你好"),
+            message=Message(text),
             to_me=True,
         )
 
         ctx.receive_event(bot, event)
 
     create_handler.assert_awaited_once()
-    ask.assert_awaited_once()
+    ask.assert_awaited_once_with(handler, text, None, message_id=str(event.message_id))
     handler.send.assert_awaited_once()
 
 
@@ -1052,12 +1177,12 @@ async def test_llm_mention_can_be_disabled(app: App, mock_models, mocker):
 
 async def test_llm_handler_logs_metadata_without_content(app: App, mock_models, mocker, respx_mock: MockRouter):
     """会话日志使用随机关联 ID 和长度，不记录输入输出正文。"""
-    from src.plugins.llm.handler import LLMHandler
+    from src.plugins.llm.chat.handler import LLMHandler
 
     respx_mock.post("https://api.example.com/chat/completions").mock(
         return_value=_chat_wire_reply(content="private-output", model="actual-model"),
     )
-    logger_info = mocker.patch("src.plugins.llm.handler.logger.info")
+    logger_info = mocker.patch("src.plugins.llm.chat.handler.logger.info")
     handler = LLMHandler("test-model", session_affinity="abcdef1234567890")
 
     await handler.ask("private-input")
@@ -1122,7 +1247,7 @@ async def test_llm_with_tool(app: App, respx_mock: MockRouter, mock_models, mock
         """
         return "晴，25 度"
 
-    mocker.patch("src.plugins.llm.handler.collect_tools", return_value=[Tool(get_weather)])
+    mocker.patch("src.plugins.llm.chat.handler.collect_tools", return_value=[Tool(get_weather)])
 
     # 第一轮返回工具调用，第二轮返回最终答复
     respx_mock.post("https://api.example.com/chat/completions").mock(
@@ -1196,13 +1321,13 @@ async def test_request_wait_notice_replies_to_trigger_message(
     expected_reply: str | bool,
 ):
     """请求等待提示回复触发消息，并区分首次与后续心跳。"""
+    from src.plugins.llm.chat.command import _send_request_wait_notice
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.dialogue import _send_request_wait_notice
 
     mocker.patch.object(plugin_config, "max_requests", 10)
     message = mocker.Mock()
     message.send = mocker.AsyncMock()
-    text = mocker.patch("src.plugins.llm.dialogue.UniMessage.text", return_value=message)
+    text = mocker.patch("src.plugins.llm.chat.command.UniMessage.text", return_value=message)
 
     await _send_request_wait_notice(count, request_count, tool_call_count, message_id=message_id)
 
@@ -1214,8 +1339,8 @@ async def test_request_wait_notice_repeats_until_final_completion(
     app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
 ):
     """等待提示持续到回复完成，工具次数只统计成功执行的调用。"""
+    from src.plugins.llm.chat.handler import LLMHandler
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.handler import LLMHandler
 
     model, _ = mock_models
     model.stream = True
@@ -1297,8 +1422,8 @@ async def test_request_wait_notice_is_cancelled_before_delay_for_fast_response(
     app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
 ):
     """Agent 在提示延迟内直接完成时不发送等待提示。"""
+    from src.plugins.llm.chat.handler import LLMHandler
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.handler import LLMHandler
 
     notify = mocker.AsyncMock()
     mocker.patch.object(plugin_config, "request_notice_delay", 60)
@@ -1315,9 +1440,9 @@ async def test_request_wait_notice_is_cancelled_when_initial_request_fails(
     app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
 ):
     """首次模型请求异常时也会取消并等待提示任务退出。"""
+    from src.plugins.llm.chat.handler import LLMHandler
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     notice_started = asyncio.Event()
     notice_cancelled = asyncio.Event()
@@ -1377,10 +1502,10 @@ def _chat_wire_reply(
 
 @pytest.mark.parametrize("image_only", [True, False], ids=["image-only", "business-only"])
 async def test_chat_executes_only_authorized_tools(app: App, mocker, respx_mock: MockRouter, image_only: bool):
+    from src.plugins.llm.chat.handler import LLMHandler
     from src.plugins.llm.config import ModelConfig, plugin_config
-    from src.plugins.llm.handler import LLMHandler
+    from src.plugins.llm.drawing.tool import ImageToolOptions
     from src.plugins.llm.schemas import ImageResult, image_from_bytes
-    from src.plugins.llm.tools.image import ImageToolOptions
 
     endpoint = "https://chat.example.com/v1"
     chat_model = ModelConfig(name="text", base_url=endpoint)
@@ -1389,7 +1514,7 @@ async def test_chat_executes_only_authorized_tools(app: App, mocker, respx_mock:
     searched = mocker.patch("ddgs.ddgs.DDGS.text", return_value=results)
     image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"tool result")
     drew = mocker.patch(
-        "src.plugins.llm.tools.image.ImageToolTurn.run",
+        "src.plugins.llm.drawing.tool.ImageToolTurn.run",
         return_value=ImageResult("本地画图", [image], None, 0.5),
     )
     route = respx_mock.post(f"{endpoint}/chat/completions").mock(
@@ -1431,8 +1556,8 @@ async def test_budget_guidance_does_not_change_rollback_history(
     app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
 ):
     """撤销一轮同时移除这一轮的用户消息、工具往返和收尾回复。"""
+    from src.plugins.llm.chat.handler import LAST_TOOL_REQUEST_PROMPT, REQUEST_LIMIT_PROMPT, LLMHandler
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.handler import LAST_TOOL_REQUEST_PROMPT, REQUEST_LIMIT_PROMPT, LLMHandler
 
     mocker.patch.object(plugin_config, "max_requests", 3)
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
@@ -1472,8 +1597,8 @@ async def test_request_limit_generates_final_response_with_tool_choice_none(
     """最后一次请求保留缓存前缀和工具定义，并以显式 none 生成收尾回复。"""
     from pydantic_ai.usage import RequestUsage
 
+    from src.plugins.llm.chat.handler import REQUEST_BUDGET_PROMPT, REQUEST_LIMIT_PROMPT, LLMHandler
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.handler import REQUEST_BUDGET_PROMPT, REQUEST_LIMIT_PROMPT, LLMHandler
 
     mocker.patch.object(plugin_config, "max_requests", 2)
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
@@ -1520,16 +1645,16 @@ async def test_request_limit_generates_final_response_with_tool_choice_none(
 
 
 @pytest.mark.parametrize("final_kind", ["tool_calls", "http_error", "empty"])
-async def test_request_limit_uses_completed_results_when_final_response_is_unusable(
+async def test_request_limit_retains_usable_reply_or_completed_results(
     app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool, final_kind: str
 ):
-    """收尾失败、仍调用工具或没有可用内容时，展示已经获得的工具结果。"""
+    """收尾回复保留可用正文，失败或没有内容时才展示已经获得的工具结果。"""
+    from src.plugins.llm.chat.handler import REQUEST_LIMIT_PROMPT, LLMHandler
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.handler import REQUEST_LIMIT_PROMPT, LLMHandler
 
-    unusable_reply = {
+    final_reply = {
         "tool_calls": _chat_wire_reply(
-            content="忽略重复的工具调用", tools=("get_weather",), call_id_prefix="late_call"
+            content="查到了，天气晴朗。", tools=("get_weather",), call_id_prefix="late_call"
         ),
         "http_error": httpx.Response(502, json={"error": {"message": "收尾请求失败"}}),
         "empty": _chat_wire_reply(content=""),
@@ -1538,7 +1663,7 @@ async def test_request_limit_uses_completed_results_when_final_response_is_unusa
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
         side_effect=[
             _chat_wire_reply(tools=("get_weather",)),
-            unusable_reply,
+            final_reply,
             _chat_wire_reply(content="继续回答"),
         ],
     )
@@ -1548,10 +1673,11 @@ async def test_request_limit_uses_completed_results_when_final_response_is_unusa
 
     assert route.call_count == 2
     weather_tool.assert_awaited_once_with()
-    assert completion.content.startswith("模型请求已达到上限，无法继续查询")
-    assert "get_weather（{}）\n晴" in completion.content
-    assert "忽略重复的工具调用" not in completion.content
-    assert completion.finish_reason == "stop"
+    if final_kind == "tool_calls":
+        assert completion.content == "查到了，天气晴朗。"
+    else:
+        assert completion.content.startswith("模型请求已达到上限，无法继续查询")
+        assert "get_weather（{}）\n晴" in completion.content
     final_request = json.loads(route.calls[1].request.content)
     assert final_request["tool_choice"] == "none"
 
@@ -1567,8 +1693,8 @@ async def test_penultimate_request_warns_model_to_finish_tool_calls(
     app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
 ):
     """最后一次允许工具的请求会提前要求模型集中完成剩余查询。"""
+    from src.plugins.llm.chat.handler import LAST_TOOL_REQUEST_PROMPT, LLMHandler
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.handler import LAST_TOOL_REQUEST_PROMPT, LLMHandler
 
     mocker.patch.object(plugin_config, "max_requests", 3)
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
@@ -1600,8 +1726,8 @@ async def test_penultimate_request_warns_model_to_finish_tool_calls(
 
 async def test_disabled_tools_are_not_executed(app: App, mock_models, respx_mock: MockRouter, weather_tool):
     """关闭工具后拒绝服务端发来的工具调用，续聊也不带上失败请求。"""
-    from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.chat.handler import LLMHandler
+    from src.plugins.llm.providers.support import ProviderError
 
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
         side_effect=[
@@ -1630,7 +1756,7 @@ async def test_disabled_tools_are_not_executed(app: App, mock_models, respx_mock
 
 async def test_images_require_declared_vision_capability(app: App, mock_models):
     """图片请求必须由模型配置显式声明 vision 能力。"""
-    from src.plugins.llm.handler import LLMHandler
+    from src.plugins.llm.chat.handler import LLMHandler
     from src.plugins.llm.schemas import image_from_bytes
 
     handler = LLMHandler("test-model")
@@ -1643,7 +1769,7 @@ async def test_images_require_declared_vision_capability(app: App, mock_models):
 @respx.mock(assert_all_called=True)
 async def test_declared_vision_model_uses_single_request(app: App, respx_mock: MockRouter, mock_models):
     """声明 vision 的模型直接接收图片，不经过额外模型调用。"""
-    from src.plugins.llm.handler import LLMHandler
+    from src.plugins.llm.chat.handler import LLMHandler
     from src.plugins.llm.schemas import image_from_bytes
 
     model, _ = mock_models
@@ -1675,7 +1801,7 @@ async def test_vision_only_model_is_rejected_for_text_dialogue(app: App, mock_mo
     vision_model = ModelConfig(name="vision-only", capabilities={"vision"})
     mocker.patch.object(plugin_config, "models", [text_model, vision_model])
     mocker.patch(
-        "src.plugins.llm.dialogue.get_available_model_names",
+        "src.plugins.llm.chat.command.get_available_model_names",
         return_value=["test-model", "vision-only"],
     )
 
@@ -1691,8 +1817,8 @@ async def test_vision_only_model_is_rejected_for_text_dialogue(app: App, mock_mo
 
 async def test_missing_base_url_raises_config_error(app: App, mocker):
     """模型和全局地址都为空时在发起 HTTP 请求前给出明确错误。"""
+    from src.plugins.llm.chat.handler import LLMHandler
     from src.plugins.llm.config import ModelConfig, plugin_config
-    from src.plugins.llm.handler import LLMHandler
 
     mocker.patch.object(plugin_config, "base_url", "")
     mocker.patch.object(plugin_config, "models", [ModelConfig(name="missing-url")])
@@ -2285,7 +2411,7 @@ async def test_llm_send_md_pic_fallback(app: App, respx_mock: MockRouter, mock_m
     """Markdown 渲染失败时退回文字回复"""
 
     # 直接让渲染函数失败，模拟 htmlrender 不可用
-    mocker.patch("src.plugins.llm.reply.try_render_markdown", return_value=None)
+    mocker.patch("src.plugins.llm.chat.reply.try_render_markdown", return_value=None)
 
     respx_mock.post("https://api.example.com/chat/completions").mock(
         return_value=_chat_wire_reply(content="**加粗**"),
@@ -2309,10 +2435,10 @@ async def test_try_send_markdown_uses_native_style_on_supported_adapter(app: App
     """支持的平台使用 UniSeg 的原生 Markdown 样式发送。"""
     from nonebot_plugin_alconna import SupportAdapter, UniMessage
 
-    from src.plugins.llm.reply import try_send_markdown
+    from src.plugins.llm.chat.reply import try_send_markdown
 
     mocker.patch(
-        "src.plugins.llm.reply.get_target",
+        "src.plugins.llm.chat.reply.get_target",
         return_value=mocker.Mock(adapter=SupportAdapter.qq),
     )
     send = mocker.patch.object(UniMessage, "send", autospec=True)
@@ -2329,10 +2455,10 @@ async def test_try_send_markdown_skips_unsupported_adapter(app: App, mocker):
     """非 QQ 平台不尝试发送原生 Markdown，以便继续图片或文本回退。"""
     from nonebot_plugin_alconna import SupportAdapter, UniMessage
 
-    from src.plugins.llm.reply import try_send_markdown
+    from src.plugins.llm.chat.reply import try_send_markdown
 
     mocker.patch(
-        "src.plugins.llm.reply.get_target",
+        "src.plugins.llm.chat.reply.get_target",
         return_value=mocker.Mock(adapter=SupportAdapter.discord),
     )
     send = mocker.patch.object(UniMessage, "send", autospec=True)
@@ -2345,10 +2471,10 @@ async def test_try_send_markdown_falls_back_after_send_error(app: App, mocker):
     """平台拒绝原生 Markdown 时返回失败，让调用方继续回退。"""
     from nonebot_plugin_alconna import SupportAdapter, UniMessage
 
-    from src.plugins.llm.reply import try_send_markdown
+    from src.plugins.llm.chat.reply import try_send_markdown
 
     mocker.patch(
-        "src.plugins.llm.reply.get_target",
+        "src.plugins.llm.chat.reply.get_target",
         return_value=mocker.Mock(adapter=SupportAdapter.qq),
     )
     mocker.patch.object(UniMessage, "send", autospec=True, side_effect=RuntimeError("send failed"))
@@ -2358,9 +2484,9 @@ async def test_try_send_markdown_falls_back_after_send_error(app: App, mocker):
 
 async def test_chat_with_no_discovered_tools_sends_no_tools(app: App, mock_models, mocker, respx_mock: MockRouter):
     """开启工具增强但没有找到工具时，仍可直接回答。"""
-    from src.plugins.llm.handler import LLMHandler
+    from src.plugins.llm.chat.handler import LLMHandler
 
-    mocker.patch("src.plugins.llm.handler.collect_tools", return_value=[])
+    mocker.patch("src.plugins.llm.chat.handler.collect_tools", return_value=[])
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
         return_value=_chat_wire_reply(content="你好呀"),
     )
@@ -2376,7 +2502,7 @@ async def test_chat_refreshes_plugin_tools_between_turns(app: App, mock_models, 
     """同一会话能在下一轮发现并调用刚通过插件公开的工具。"""
     from nonebot import get_plugin_by_module_name
 
-    from src.plugins.llm.handler import LLMHandler
+    from src.plugins.llm.chat.handler import LLMHandler
 
     def new_weather_tool() -> str:
         return "新的天气结果"
@@ -2411,7 +2537,7 @@ async def test_send_image_only_sends_statistics(app: App, mock_models, mocker):
     from nonebot_plugin_alconna import UniMessage
     from pydantic_ai.usage import RequestUsage
 
-    from src.plugins.llm.reply import ReplySender
+    from src.plugins.llm.chat.reply import ReplySender
     from src.plugins.llm.schemas import Completion, image_from_bytes
 
     send = mocker.patch.object(UniMessage, "send", autospec=True)
@@ -2430,7 +2556,7 @@ async def test_send_image_only_sends_statistics(app: App, mock_models, mocker):
 
 async def test_draw_command_requires_image_model(app: App, mock_models):
     """本群没有生图模型时 /draw 直接提示，不去请求对话模型。"""
-    from src.plugins.llm.dialogue import draw_cmd
+    from src.plugins.llm.drawing.command import draw_cmd
 
     async with app.test_matcher() as ctx:
         adapter = get_adapter(Adapter)
@@ -2451,9 +2577,9 @@ async def test_generate_image_tool_errors(app: App, mocker):
     """工具启用、群选型和服务错误分别在实际请求时检查。"""
     from src.plugins.llm.config import ModelConfig, plugin_config
     from src.plugins.llm.data_source import set_available_model_names
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.drawing.tool import ImageToolContext, ImageToolOptions, ImageToolTurn, generate_image
+    from src.plugins.llm.providers.support import ProviderError
     from src.plugins.llm.tools import ToolContext
-    from src.plugins.llm.tools.image import ImageToolContext, ImageToolOptions, ImageToolTurn, generate_image
 
     text = ModelConfig(name="text-only", base_url="https://chat.example.com/v1")
     painter = ModelConfig(name="painter", provider="openai_images", base_url="https://images.example.com/v1")
@@ -2472,7 +2598,7 @@ async def test_generate_image_tool_errors(app: App, mocker):
     assert isinstance(result, str)
     assert "未声明 image_generation 能力" in result
 
-    mocker.patch("src.plugins.llm.image_service.generate_images", side_effect=ProviderError("boom"))
+    mocker.patch("src.plugins.llm.drawing.service.generate_images", side_effect=ProviderError("boom"))
     result = await generate_image(mocker.Mock(deps=tool_context(painter.name)), "一只猫")
     assert result == "错误：生成图片失败：boom"
 
@@ -2481,14 +2607,14 @@ async def test_image_only_chat_delivers_tool_image_and_replays_text(
     app: App, mock_models, mocker, respx_mock: MockRouter
 ):
     """只开放生图工具，回复保留原图，之后的模型请求只重放工具结果文本。"""
-    from src.plugins.llm.handler import LLMHandler
+    from src.plugins.llm.chat.handler import LLMHandler
+    from src.plugins.llm.drawing.tool import ImageToolOptions
     from src.plugins.llm.schemas import ImageResult, image_from_bytes
-    from src.plugins.llm.tools.image import ImageToolOptions
 
     image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"tool result")
     image_result = ImageResult("本地画图", [image], None, 0.5)
     image_task = mocker.Mock(run=mocker.AsyncMock(return_value=(image_result, None)))
-    mocker.patch("src.plugins.llm.tools.image.select_image_task", return_value=image_task)
+    mocker.patch("src.plugins.llm.drawing.tool.select_image_task", return_value=image_task)
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
         side_effect=[
             _chat_wire_reply(tools=("generate_image",), tool_arguments={"generate_image": {"prompt": "一只猫"}}),
@@ -2561,9 +2687,9 @@ async def test_llm_model_set_and_clear_image(app: App, mocker):
 
 async def test_image_tool_requires_explicit_option(app: App, mocker, respx_mock: MockRouter):
     """生图会产生费用：/chat -a 不再自动带上生图工具，只有 -i/--image 显式要求时才开放。"""
+    from src.plugins.llm.chat.command import _create_dialogue
     from src.plugins.llm.config import ModelConfig, ProviderName, plugin_config
     from src.plugins.llm.data_source import set_available_model_names
-    from src.plugins.llm.dialogue import _create_dialogue
 
     chat_model = ModelConfig(name="test-model", base_url="https://chat.example.com")
     painter = ModelConfig(name="painter", provider=ProviderName.OPENAI_IMAGES, base_url="https://images.example.com")

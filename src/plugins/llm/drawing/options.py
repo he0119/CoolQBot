@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .openai_image_limits import size_error
+from .openai_limits import size_error
 
 if TYPE_CHECKING:
     from typing import TypeIs
@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryImage, ModelRequest
     from pydantic_ai.usage import RequestUsage
 
-    from .config import ImageFormat, ModelConfig
+    from ..config import ImageFormat, ModelConfig
 
 
 _STATIC_FORMATS = frozenset({"png", "jpeg", "webp"})
@@ -106,8 +106,8 @@ def declared_options_error(
     ):
         return f"未声明支持 {output_format} 格式"
 
-    if options.size == "auto" and not capabilities.auto_size:
-        return "显式 --size auto 仅支持官方 Images 直连"
+    if options.size == "auto" and not (capabilities.auto_size or capabilities.defaults.size == "auto"):
+        return "此模型不支持 --size auto，请指定像素尺寸或配置默认尺寸为 auto"
     if options.size and options.size != "auto" and not _SIZE_PATTERN.fullmatch(options.size):
         return f"换算出的尺寸 {options.size} 超出允许范围"
 

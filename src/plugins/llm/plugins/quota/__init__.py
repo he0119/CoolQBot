@@ -8,7 +8,7 @@ from nonebot_plugin_alconna.builtins.extensions.telegram import TelegramSlashExt
 from nonebot_plugin_user import UserSession
 
 from ...config import plugin_config
-from ...data_source import get_available_model_names, get_model_name
+from ...data_source import get_model_overview
 from ...rules import NON_PRIVATE_RULE
 from .base import QuotaError
 from .data_source import get_quota, get_quotas
@@ -43,6 +43,23 @@ quota_cmd = on_alconna(
 quota_cmd.shortcut(r"llm\s+quota(?=\s|$)", command="quota", prefix=True, humanized="llm quota [模型名|--all]")
 
 
+async def _get_default_quota(names: list[str], default_name: str) -> str:
+    if default_name in names and plugin_config.get_model(default_name).quota is not None:
+        return await get_quota(plugin_config.resolve(default_name))
+
+    enabled = [plugin_config.get_model(name) for name in names]
+    candidates = [model.name for model in enabled if model.quota is not None]
+    if len(candidates) == 1:
+        return await get_quota(plugin_config.resolve(candidates[0]))
+    if candidates:
+        raise QuotaError(f"本群有多个模型配置了额度查询：{'、'.join(candidates)}。请指定模型名，或使用 /quota --all")
+
+    invalid = [model for model in enabled if model.quota_config_error]
+    if invalid:
+        return await get_quotas(invalid)
+    raise QuotaError("本群已启用的模型均未配置额度查询")
+
+
 @quota_cmd.handle()
 async def quota_handle(
     user: UserSession,
@@ -51,28 +68,23 @@ async def quota_handle(
 ):
     if not plugin_config.get_model_names():
         await quota_cmd.finish("未配置任何模型，请先在 .env 中配置 LLM__MODELS")
-    names = await get_available_model_names(user.session_id)
+    overview = await get_model_overview(user.session_id)
+    names = overview.available_model_names
     if not names:
         await quota_cmd.finish("本群未启用任何模型，请联系超级管理员配置", at_sender=True)
 
     if query_all.result and model.available:
         await quota_cmd.finish("不能同时指定模型和 --all", at_sender=True)
-    if query_all.result:
-        try:
+    if model.available and model.result not in names:
+        await quota_cmd.finish(f"本群未启用的模型：{model.result}，可用：{'、'.join(names)}", at_sender=True)
+
+    try:
+        if query_all.result:
             result = await get_quotas([plugin_config.resolve(name) for name in names])
-        except (QuotaError, ValueError) as e:
-            await quota_cmd.finish(str(e), at_sender=True)
-        await quota_cmd.finish(result, at_sender=True)
-
-    try:
-        name = model.result if model.available else await get_model_name(user.session_id)
-    except ValueError as e:
-        await quota_cmd.finish(str(e), at_sender=True)
-    if name not in names:
-        await quota_cmd.finish(f"本群未启用的模型：{name}，可用：{'、'.join(names)}", at_sender=True)
-
-    try:
-        result = await get_quota(plugin_config.resolve(name))
+        elif model.available:
+            result = await get_quota(plugin_config.resolve(model.result))
+        else:
+            result = await _get_default_quota(names, overview.model_name)
     except (QuotaError, ValueError) as e:
         await quota_cmd.finish(str(e), at_sender=True)
     await quota_cmd.finish(result, at_sender=True)

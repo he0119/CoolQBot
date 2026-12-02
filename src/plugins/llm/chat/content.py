@@ -3,55 +3,80 @@
 把当前消息和被回复的消息拆成文字与图片，并标明两者的关系，避免模型混淆。
 """
 
+from dataclasses import dataclass
+from io import BytesIO
 from typing import TYPE_CHECKING
 
 from nonebot.adapters import Bot, Event
+from nonebot.log import logger
 from nonebot.typing import T_State
-from nonebot_plugin_alconna import Image, Match, MsgId, UniMessage, get_message_id, image_fetch
-from nonebot_plugin_alconna.builtins.extensions.reply import ReplyRecordExtension
+from nonebot_plugin_alconna import Image, Reply, UniMessage, get_message_id, image_fetch
+from nonebot_plugin_alconna.uniseg import reply_fetch
+from PIL import Image as PILImage
 
-from .config import plugin_config
-from .schemas import image_from_bytes
+from ..config import plugin_config
+from ..schemas import image_from_bytes
 
 if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryContent, BinaryImage
 
 
+@dataclass(frozen=True)
+class DialogueContent:
+    text: str
+    images: "list[BinaryImage]"
+    warning: str
+
+    @property
+    def available(self) -> bool:
+        return bool(self.text or self.images)
+
+
 def extract_follow_up(event: Event, bot: Bot, state: T_State) -> tuple[UniMessage, str, Event, Bot, T_State]:
     """提取续聊消息及下载其中媒体所需的事件上下文。"""
-    return UniMessage.of(event.get_message(), bot=bot), get_message_id(event), event, bot, state
+    return UniMessage.of(event.get_message(), bot=bot), get_message_id(event, bot), event, bot, state
 
 
 async def extract_dialogue_content(
-    content: Match[UniMessage],
-    msg_id: MsgId,
-    ext: ReplyRecordExtension,
-    bot: Bot,
+    current_message: UniMessage,
     event: Event,
+    bot: Bot,
     state: T_State,
-) -> "tuple[str, list[BinaryImage] | None]":
-    """分别提取当前消息与被回复消息，并编码其回复关系。"""
-    current_message = content.result if content.available else UniMessage()
+) -> DialogueContent:
+    """分别提取当前消息与引用消息，记录缺失内容。"""
+    warnings = []
     reply_message = UniMessage()
-    reply = ext.get_reply(msg_id)
-    has_reply = reply is not None
-    if reply is not None:
-        if not reply.msg:
-            raise ValueError("上一条消息内容为空")
-        raw_reply_message = reply.msg
-        if isinstance(raw_reply_message, str):
-            raw_reply_message = event.get_message().__class__(raw_reply_message)
-        reply_message = UniMessage.of(raw_reply_message, bot=bot)
+    has_reply = False
+    try:
+        reply = await reply_fetch(event, bot)
+        if reply is None:
+            reply = next(iter(current_message.get(Reply)), None)
+        if reply is not None:
+            has_reply = True
+            if isinstance(reply.msg, str):
+                reply_message = UniMessage.text(reply.msg)
+            elif reply.msg:
+                reply_message = UniMessage.of(reply.msg, bot=bot)
+    except Exception as error:
+        logger.warning("引用消息读取失败（错误类型={}）", type(error).__name__)
+        warnings.append("引用消息读取失败")
+        has_reply = False
 
     current_text = current_message.extract_plain_text().strip()
     replied_text = reply_message.extract_plain_text().strip()
-    current_images = current_message.get(Image)
-    replied_images = reply_message.get(Image)
-    images = await fetch_message_images([*current_images, *replied_images], event, bot, state)
+    current_segments = current_message.get(Image)
+    replied_segments = [segment for segment in reply_message if isinstance(segment, Image)]
+    current_images = await _fetch_message_images(current_segments, event, bot, state)
+    replied_images = await _fetch_message_images(replied_segments, event, bot, state)
 
-    if has_reply and not current_text and not current_images:
-        return replied_text, images or None
-    if has_reply:
+    if has_reply and not (replied_text or replied_segments):
+        warnings.append("上一条消息内容为空")
+    if missing := len(current_segments) - len(current_images):
+        warnings.append(f"本次消息有 {missing} 张图片读取失败")
+    if missing := len(replied_segments) - len(replied_images):
+        warnings.append(f"引用消息有 {missing} 张图片读取失败")
+
+    if (current_text or current_images) and (replied_text or replied_images):
         text = format_reply_context(
             current_text,
             replied_text,
@@ -59,8 +84,8 @@ async def extract_dialogue_content(
             replied_image_count=len(replied_images),
         )
     else:
-        text = current_text
-    return text, images or None
+        text = current_text or replied_text
+    return DialogueContent(text, [*current_images, *replied_images], "。".join(warnings))
 
 
 def format_reply_context(
@@ -92,19 +117,23 @@ def format_reply_context(
     return "\n".join(parts)
 
 
-async def fetch_message_images(
+async def _fetch_message_images(
     image_segments: list[Image],
     event: Event,
     bot: Bot,
     state: T_State,
 ) -> "list[BinaryImage]":
-    """读取一条消息中的全部图片。"""
+    """逐张读取图片，某张下载或格式检查失败时仍读取其余图片。"""
     images: list[BinaryImage] = []
     for image in image_segments:
-        data = await image_fetch(event, bot, state, image)
-        if not data:
-            raise ValueError("图片读取失败")
-        images.append(image_from_bytes(data))
+        try:
+            if data := await image_fetch(event, bot, state, image):
+                binary = image_from_bytes(data)
+                with PILImage.open(BytesIO(data)) as decoded:
+                    decoded.verify()
+                images.append(binary)
+        except Exception as error:
+            logger.warning("图片读取失败（错误类型={}）", type(error).__name__)
     return images
 
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from time import perf_counter
 from typing import TYPE_CHECKING
@@ -10,9 +10,13 @@ from typing import TYPE_CHECKING
 from nonebot import logger
 from PIL import Image
 
-from .config import ModelCapability, ModelConfig, plugin_config
-from .data_source import get_image_model_candidates
-from .drawing import (
+from ..config import ModelCapability, ModelConfig, plugin_config
+from ..data_source import get_image_model_candidates
+from ..providers.support import ProviderError
+from ..schemas import ImageResult, format_usage
+from .openai_limits import ALIGNMENT, aligned_ratio_size, size_error
+from .options import is_image_format
+from .providers import (
     ImageCapabilities,
     ImageRequestOptions,
     ImageResponseError,
@@ -20,11 +24,7 @@ from .drawing import (
     get_image_capabilities,
     image_options_error,
 )
-from .drawing_options import is_image_format
-from .image_requirements import DEFAULT_SHORT_EDGE, HD_SIZE, SIZE_PATTERN, ImageRequirements
-from .model_support import ProviderError
-from .openai_image_limits import aligned_ratio_size
-from .schemas import ImageResult, format_usage
+from .requirements import DEFAULT_SHORT_EDGE, HD_SIZE, SIZE_PATTERN, ImageRequirements
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -50,16 +50,61 @@ def _gif_preset(model: ModelConfig, default_size: str, short_edge: int, ratio: t
     restriction = formats if formats is not None else model.image_sizes or None
     if restriction is not None:
         presets = presets & restriction
-    if ratio is None and default_size in presets:
-        return default_size
     width_ratio, height_ratio = ratio or (1, 1)
     matching: list[tuple[int, int, str]] = []
     for value in presets:
         width, height = map(int, value.split("x"))
+        if size_error(width, height, animated=True):
+            continue
+        if ratio is None and value == default_size:
+            return default_size
         if width * height_ratio == height * width_ratio:
             edge = min(width, height)
             matching.append((abs(edge - short_edge), -edge, value))
     return min(matching)[2] if matching else ""
+
+
+def _declared_default_size(
+    requirements: ImageRequirements,
+    model: ModelConfig,
+    capabilities: ImageCapabilities,
+    output_format: str,
+    *,
+    inferred_size: str = "",
+) -> str:
+    sizes = model.image_sizes_by_format.get(output_format, model.image_sizes) if is_image_format(output_format) else ()
+    if not sizes:
+        return inferred_size
+    default_size = capabilities.defaults.size
+    options = ImageRequestOptions(
+        output_format=requirements.output_format, size=inferred_size, frame_count=requirements.frame_count
+    )
+    if not inferred_size and default_size and not image_options_error(model, options):
+        return ""
+    target_edge = _model_default_edge(default_size)
+
+    def preference(size: str) -> tuple[int, bool, str]:
+        return abs(_model_default_edge(size) - target_edge), size != inferred_size, size
+
+    candidates = set(sizes)
+    if inferred_size:
+        candidates.add(inferred_size)
+    first_error = ""
+    ratio = requirements.aspect_ratio
+    rounding = ALIGNMENT / 2 if capabilities.official_geometry else 0.5
+    for size in sorted(candidates, key=preference):
+        if ratio and size != inferred_size:
+            width, height = map(int, size.split("x"))
+            if not _matches_ratio(width, height, ratio, pixel_tolerance=rounding):
+                continue
+        if error := image_options_error(model, replace(options, size=size)):
+            first_error = first_error or error
+        else:
+            return size
+    if inferred_size:
+        # 没有匹配的声明尺寸时，保留原推导尺寸，由调用方给出具体的校验错误。
+        return inferred_size
+    raise ProviderError(first_error)
 
 
 def _resolve_size(
@@ -75,22 +120,29 @@ def _resolve_size(
             return "auto"
         if not ratio:
             return HD_SIZE
+        edge = _model_default_edge(HD_SIZE)
         if capabilities.official_geometry:
-            return aligned_ratio_size(ratio, int(HD_SIZE.split("x")[0]), fit_hd=output_format != "gif")
-        return _size_at_short_edge(ratio, int(HD_SIZE.split("x")[0]))
+            return aligned_ratio_size(ratio, edge, animated=output_format == "gif")
+        return _size_at_short_edge(ratio, edge)
     default_size = capabilities.defaults.size
     edge = _model_default_edge(default_size)
     if output_format == "gif" and capabilities.explicit_frames:
         if preset := _gif_preset(model, default_size, edge, ratio):
             return preset
+    inferred_size = ""
     if ratio:
         if capabilities.official_geometry:
-            return aligned_ratio_size(ratio, edge, fit_hd=False)
-        return _size_at_short_edge(ratio, edge)
-    format_sizes = model.image_sizes_by_format.get(output_format) if is_image_format(output_format) else None
-    if format_sizes and len(format_sizes) == 1 and default_size not in format_sizes:
-        return next(iter(format_sizes))
-    return ""
+            inferred_size = aligned_ratio_size(ratio, edge, animated=output_format == "gif")
+        else:
+            inferred_size = _size_at_short_edge(ratio, edge)
+    return _declared_default_size(requirements, model, capabilities, output_format, inferred_size=inferred_size)
+
+
+def _matches_ratio(width: int, height: int, ratio: tuple[int, int], *, pixel_tolerance: float) -> bool:
+    scaled_width, scaled_height = width * ratio[1], height * ratio[0]
+    difference = abs(scaled_width - scaled_height)
+    # 小图的相对误差也不得超过八分之一。
+    return difference <= pixel_tolerance * max(ratio) and difference * 8 <= max(scaled_width, scaled_height)
 
 
 def format_image_failure(error: Exception) -> str:
@@ -129,10 +181,11 @@ class ImageTask:
                 raise ProviderError(f"第 {number} 张图片要求 {self.expected_format}，服务返回 {actual_format}")
             if size and size != "auto" and size != actual_size:
                 raise ProviderError(f"第 {number} 张图片要求 {size}，服务返回 {actual_size}")
-            if self.expected_ratio:
+            if self.expected_ratio and not _matches_ratio(
+                width, height, self.expected_ratio, pixel_tolerance=ALIGNMENT
+            ):
                 a, b = self.expected_ratio
-                if width * b != height * a:
-                    raise ProviderError(f"第 {number} 张图片要求宽高比 {a}:{b}，服务返回 {actual_size}")
+                raise ProviderError(f"第 {number} 张图片要求宽高比 {a}:{b}，服务返回 {actual_size}")
             if actual_format == "gif" and frames < 2:
                 raise ProviderError(f"第 {number} 张图片要求多帧 GIF，服务返回 {frames} 帧")
             if self.expected_frames is not None and frames != self.expected_frames:
@@ -197,10 +250,10 @@ def prepare_image(
 
     defaults = capabilities.defaults
     output_format = requirements.output_format or defaults.output_format or "png"
-    size = _resolve_size(requirements, model, capabilities, output_format)
     ratio = requirements.aspect_ratio
     if capabilities.official_geometry and output_format != "gif" and ratio and max(ratio) > 3 * min(ratio):
         raise ProviderError("官方 Images 宽高比必须在 1:3 至 3:1 之间")
+    size = _resolve_size(requirements, model, capabilities, output_format)
     options = ImageRequestOptions(
         output_format=requirements.output_format, size=size, frame_count=requirements.frame_count
     )

@@ -1,5 +1,7 @@
 """官方 GPT Image 型号的改图、动画与像素限制。"""
 
+from itertools import chain
+
 _OFFICIAL_URL = "https://api.openai.com/v1"
 _GIF_MODELS = frozenset({"gpt-image-2.6-sunburst", "gpt-image-2.6-flare"})
 _VARIABLE_SIZE_MODELS = _GIF_MODELS | {
@@ -50,8 +52,8 @@ def size_error(width: int, height: int, *, animated: bool = False) -> str:
     return ""
 
 
-def aligned_ratio_size(ratio: tuple[int, int], short_edge: int, *, fit_hd: bool) -> str:
-    """Align inferred pixels only; for the HD preset fit the largest legal canvas below its target."""
+def aligned_ratio_size(ratio: tuple[int, int], short_edge: int, *, animated: bool) -> str:
+    """按目标短边和对应格式的限制推导已对齐的像素尺寸。"""
     short_part = min(ratio)
     step = ALIGNMENT
     target = max(step, (short_edge + step // 2) // step * step)
@@ -61,11 +63,12 @@ def aligned_ratio_size(ratio: tuple[int, int], short_edge: int, *, fit_hd: bool)
         width, height = (max(step, (part * edge + unit // 2) // unit * step) for part in ratio)
         return width, height
 
+    target = min(target, MAX_EDGE)
+    # 优先缩到合法范围内；只有目标像素太少时才往上找。
+    for edge in chain(range(target, 0, -step), range(target + step, MAX_EDGE + step, step)):
+        width, height = dimensions(edge)
+        if not size_error(width, height, animated=animated):
+            return f"{width}x{height}"
+    # 极端的 GIF 比例没有合法尺寸，由调用方报告校验错误。
     width, height = dimensions(target)
-    if fit_hd and max(ratio) <= 3 * short_part:
-        for edge in range(min(target, MAX_EDGE), 0, -step):
-            candidate = dimensions(edge)
-            if not size_error(*candidate):
-                width, height = candidate
-                break
     return f"{width}x{height}"

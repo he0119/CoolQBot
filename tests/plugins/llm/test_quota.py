@@ -11,6 +11,18 @@ from respx import MockRouter
 from tests.fake import fake_group_message_event_v11, fake_private_message_event_v11
 
 
+async def _assert_quota_reply(app: App, message: str, expected: str) -> None:
+    from src.plugins.llm.plugins.quota import quota_cmd
+
+    async with app.test_matcher() as ctx:
+        bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
+        event = fake_group_message_event_v11(message=Message(message))
+
+        ctx.receive_event(bot, event)
+        ctx.should_call_send(event, expected, True, at_sender=True)
+        ctx.should_finished(quota_cmd)
+
+
 def test_quota_command_belongs_to_subplugin(app: App):
     """额度命令和帮助信息由单独的子插件加载。"""
     from src.plugins.llm import llm_cmd
@@ -38,11 +50,12 @@ async def test_quota_ignores_private_messages(app: App):
 
 
 @respx.mock(assert_all_called=True)
-async def test_aperture_quota(app: App, respx_mock: MockRouter):
-    """Aperture provider 解析纳元额度桶并支持按桶筛选"""
-    from src.plugins.llm.config import ModelConfig
+async def test_aperture_quota(app: App, respx_mock: MockRouter, mocker):
+    """Aperture 使用显式接口地址和额度密钥，并按桶筛选余额。"""
+    from src.plugins.llm.config import ModelConfig, plugin_config
     from src.plugins.llm.plugins.quota.data_source import get_quota
 
+    mocker.patch.object(plugin_config, "base_url", "https://global.example.com/v1")
     route = respx_mock.get("https://ai.example.com/api/quotas").mock(
         return_value=httpx.Response(
             200,
@@ -56,9 +69,12 @@ async def test_aperture_quota(app: App, respx_mock: MockRouter):
     )
     model = ModelConfig(
         name="deepseek-aperture",
+        base_url="https://model.example.com/v1",
+        api_key="sk-model",
         quota={
             "provider": "aperture",
             "api_url": "https://ai.example.com/api/quotas",
+            "api_key": "sk-aperture",
             "bucket": "deepseek",
         },
     )
@@ -66,6 +82,7 @@ async def test_aperture_quota(app: App, respx_mock: MockRouter):
     result = await get_quota(model)
 
     assert result == "deepseek-aperture 剩余额度：\n  deepseek: 4.82 元"
+    assert route.calls[0].request.headers["Authorization"] == "Bearer sk-aperture"
     assert route.calls[0].request.headers["User-Agent"].startswith("CoolQBot/")
 
 
@@ -81,6 +98,7 @@ async def test_quota_api_url_falls_back_to_global_base_url(app: App, respx_mock:
     model = ModelConfig(
         name="aperture",
         base_url="https://model.example.com",
+        api_key="sk-model",
         quota={"provider": "aperture"},
     )
     mocker.patch.object(plugin_config, "base_url", "https://global.example.com/v1")
@@ -89,11 +107,12 @@ async def test_quota_api_url_falls_back_to_global_base_url(app: App, respx_mock:
 
     assert result == "aperture 剩余额度：\n  shared: 1.00 元"
     assert route.call_count == 1
+    assert "Authorization" not in route.calls[0].request.headers
 
 
 @respx.mock(assert_all_called=True)
 async def test_deepseek_quota(app: App, respx_mock: MockRouter, mocker):
-    """DeepSeek provider 复用模型密钥并显示充值与赠金余额"""
+    """DeepSeek 优先查询模型自己的地址，复用模型密钥并显示余额明细。"""
     from src.plugins.llm.config import ModelConfig, plugin_config
     from src.plugins.llm.plugins.quota.data_source import get_quota
 
@@ -121,10 +140,11 @@ async def test_deepseek_quota(app: App, respx_mock: MockRouter, mocker):
     )
     model = ModelConfig(
         name="deepseek",
+        base_url="https://api.deepseek.com/v1",
         api_key="sk-model",
         quota={"provider": "deepseek"},
     )
-    mocker.patch.object(plugin_config, "base_url", "https://api.deepseek.com/v1")
+    mocker.patch.object(plugin_config, "base_url", "https://global.example.com/v1")
     logger_info = mocker.patch("src.plugins.llm.plugins.quota.data_source.logger.info")
 
     result = await get_quota(model)
@@ -138,6 +158,27 @@ async def test_deepseek_quota(app: App, respx_mock: MockRouter, mocker):
     log_text = " ".join(str(item) for item in logger_info.call_args_list)
     assert "deepseek" in log_text
     assert "sk-model" not in log_text
+
+
+@pytest.mark.parametrize("quota_key", ["", "sk-quota"])
+@respx.mock(assert_all_called=True)
+async def test_deepseek_quota_uses_explicit_endpoint(app: App, respx_mock: MockRouter, mocker, quota_key: str):
+    """显式额度地址优先，未配置额度密钥时仍可复用模型密钥。"""
+    from src.plugins.llm.config import ModelConfig, plugin_config
+    from src.plugins.llm.plugins.quota.data_source import get_quota
+
+    mocker.patch.object(plugin_config, "base_url", "https://global.example.com/v1")
+    url = "https://billing.example.com/deepseek/balance"
+    route = respx_mock.get(url).mock(return_value=httpx.Response(200, json={"is_available": True, "balance_infos": []}))
+    model = ModelConfig(
+        name="deepseek",
+        base_url="https://api.deepseek.com/v1",
+        api_key="sk-model",
+        quota={"provider": "deepseek", "api_url": url, "api_key": quota_key},
+    )
+
+    assert await get_quota(model) == "未找到 deepseek 的额度信息"
+    assert route.calls[0].request.headers["Authorization"] == f"Bearer {quota_key or 'sk-model'}"
 
 
 async def test_deepseek_quota_without_api_key(app: App):
@@ -197,6 +238,57 @@ async def test_quota_not_configured(app: App):
 
     with pytest.raises(QuotaError, match="模型 test-model 未配置额度查询"):
         await get_quota(ModelConfig(name="test-model"))
+
+
+@pytest.mark.parametrize(
+    ("provider", "quota", "expected_capability", "reason"),
+    [
+        (
+            "openai_chat_completions",
+            {"provider": "sensitive-provider", "api_key": "sensitive-quota-key"},
+            "text",
+            "provider 必须是 aperture 或 deepseek",
+        ),
+        (
+            "openai_images",
+            {"provider": "aperture", "api_key": "sensitive-quota-key", "timeout": "sensitive-timeout"},
+            "image_generation",
+            "timeout 必须是整数",
+        ),
+        ("openai_images", "sensitive-quota-input", "image_generation", "quota 必须是包含 provider 的配置对象"),
+    ],
+    ids=["unknown-provider", "bad-field", "wrong-shape"],
+)
+async def test_invalid_quota_does_not_disable_model(
+    app: App, mocker, provider: str, quota: dict[str, str] | str, expected_capability: str, reason: str
+):
+    """额度配置无效时模型仍可用，查询和日志只展示经过筛选的诊断信息。"""
+    from src.plugins.llm.config import ScopedConfig
+    from src.plugins.llm.plugins.quota.base import QuotaError
+    from src.plugins.llm.plugins.quota.data_source import get_quota
+
+    warning = mocker.patch("src.plugins.llm.config.logger.warning")
+    config = ScopedConfig.model_validate(
+        {
+            "base_url": "https://model.example.com/v1",
+            "models": [
+                {"name": "working-model", "provider": provider, "api_key": "sensitive-model-key", "quota": quota},
+            ],
+        }
+    )
+    assert config.get_model_names() == ["working-model"]
+    model = config.resolve("working-model")
+    assert model.capabilities == {expected_capability}
+    assert model.base_url == "https://model.example.com/v1"
+    assert model.api_key == "sensitive-model-key"
+    assert model.quota is None
+
+    with pytest.raises(QuotaError, match=f"额度配置无效：{reason}") as error:
+        await get_quota(model)
+    warning_text = str(warning.call_args_list)
+    assert "models[" in warning_text
+    assert reason in warning_text
+    assert "sensitive-" not in warning_text + str(error.value)
 
 
 @respx.mock(assert_all_called=True)
@@ -285,6 +377,49 @@ async def test_get_quotas_keeps_other_results_when_one_request_fails(app: App, r
 
 
 @pytest.mark.parametrize(
+    ("base_url", "quota_url", "proxy", "expected_error"),
+    [
+        ("", "https://broken.example.com:bad-port", None, "额度查询接口或代理地址无效"),
+        ("https://[broken-ipv6.example.com/v1", "", None, "额度查询接口地址无效"),
+        (
+            "",
+            "https://billing.example.com/user/balance",
+            "https://proxy.example.com:bad-port",
+            "额度查询接口或代理地址无效",
+        ),
+    ],
+    ids=["explicit-url", "implicit-url", "proxy"],
+)
+@respx.mock(assert_all_called=True)
+async def test_get_quotas_keeps_other_results_with_invalid_address(
+    app: App, respx_mock: MockRouter, base_url: str, quota_url: str, proxy: str | None, expected_error: str
+):
+    """无效的额度接口、模型地址或代理地址只影响该模型，其他请求仍返回余额。"""
+    from src.plugins.llm.config import ModelConfig
+    from src.plugins.llm.plugins.quota.data_source import get_quotas
+
+    respx_mock.get("https://working.example.com/api/quotas").mock(
+        return_value=httpx.Response(200, json={"buckets": [{"name": "working", "current": 2000000000}]})
+    )
+    models = [
+        ModelConfig(
+            name="broken",
+            base_url=base_url,
+            api_key="sk-model",
+            quota={"provider": "deepseek", "api_url": quota_url, "proxy": proxy},
+        ),
+        ModelConfig(
+            name="working", quota={"provider": "aperture", "api_url": "https://working.example.com/api/quotas"}
+        ),
+    ]
+
+    result = await get_quotas(models)
+
+    assert result == f"broken：{expected_error}\n\nworking 剩余额度：\n  working: 2.00 元"
+    assert len(respx_mock.calls) == 1
+
+
+@pytest.mark.parametrize(
     "message", ["/llm quota deepseek", "/quota deepseek", "/额度 deepseek", "/quotadeepseek", "/额度deepseek"]
 )
 @respx.mock(assert_all_called=True)
@@ -306,7 +441,6 @@ async def test_llm_quota_command_uses_selected_model(
             ModelConfig(name="without-quota"),
             ModelConfig(
                 name="deepseek",
-                api_key="sk-test",
                 quota={"provider": "deepseek"},
             ),
         ],
@@ -314,7 +448,8 @@ async def test_llm_quota_command_uses_selected_model(
 
     await set_available_model_names("QQClient_10000", ["without-quota", "deepseek"])
     mocker.patch.object(plugin_config, "base_url", "https://api.deepseek.com")
-    respx_mock.get("https://api.deepseek.com/user/balance").mock(
+    mocker.patch.object(plugin_config, "api_key", "sk-test")
+    route = respx_mock.get("https://api.deepseek.com/user/balance").mock(
         return_value=httpx.Response(
             200,
             json={
@@ -344,6 +479,8 @@ async def test_llm_quota_command_uses_selected_model(
             at_sender=True,
         )
         ctx.should_finished(quota_cmd)
+
+    assert route.calls[0].request.headers["Authorization"] == "Bearer sk-test"
 
 
 @pytest.mark.parametrize("message", ["/llm quota --all", "/quota --all", "/额度 --all", "/quota--all", "/额度--all"])
@@ -397,28 +534,126 @@ async def test_llm_quota_command_rejects_model_with_all(app: App, mocker):
         ctx.should_finished(quota_cmd)
 
 
-async def test_llm_quota_command_defaults_to_current_model(app: App, mocker):
-    """不指定模型时查询群组当前模型。"""
+@respx.mock(assert_all_called=True)
+async def test_llm_quota_command_defaults_to_current_model(app: App, respx_mock: MockRouter, mocker):
+    """只读取一次群配置，当前对话模型配置了额度时优先查询它。"""
+    from src.plugins.llm import data_source
     from src.plugins.llm.config import ModelConfig, plugin_config
-    from src.plugins.llm.data_source import set_available_model_names, set_model_name
-    from src.plugins.llm.plugins.quota import quota_cmd
+
+    url = "https://current.example.com/api/quotas"
+    respx_mock.get(url).mock(
+        return_value=httpx.Response(200, json={"buckets": [{"name": "chat", "current": 3000000000}]})
+    )
+    mocker.patch.object(
+        plugin_config,
+        "models",
+        [
+            ModelConfig(
+                name="first", quota={"provider": "aperture", "api_url": "https://first.example.com/api/quotas"}
+            ),
+            ModelConfig(name="current", quota={"provider": "aperture", "api_url": url}),
+        ],
+    )
+    await data_source.set_available_model_names("QQClient_10000", ["first", "current"])
+    await data_source.set_model_name("QQClient_10000", "current")
+    read_group = mocker.spy(data_source, "_get_config")
+
+    await _assert_quota_reply(app, "/quota", "current 剩余额度：\n  chat: 3.00 元")
+
+    read_group.assert_awaited_once_with("QQClient_10000")
+
+
+@pytest.mark.parametrize("has_text_model", [True, False], ids=["drawing-and-chat", "drawing-only"])
+@respx.mock(assert_all_called=True)
+async def test_quota_command_falls_back_to_single_enabled_candidate(
+    app: App, respx_mock: MockRouter, mocker, has_text_model: bool
+):
+    """唯一有额度配置的已启用模型可以是生图模型。"""
+    from src.plugins.llm.config import ModelConfig, plugin_config
+    from src.plugins.llm.data_source import set_available_model_names
+
+    url = "https://drawing.example.com/api/quotas"
+    respx_mock.get(url).mock(
+        return_value=httpx.Response(200, json={"buckets": [{"name": "draw", "current": 5000000000}]})
+    )
+    mocker.patch.object(
+        plugin_config,
+        "models",
+        [
+            ModelConfig(name="without-quota"),
+            ModelConfig(name="drawing", provider="openai_images", quota={"provider": "aperture", "api_url": url}),
+            ModelConfig.model_validate(
+                {"name": "broken", "provider": "openai_images", "quota": {"provider": "unknown"}}
+            ),
+            ModelConfig(name="hidden", quota={"provider": "aperture"}),
+        ],
+    )
+    names = ["without-quota", "drawing", "broken"] if has_text_model else ["drawing", "broken"]
+    await set_available_model_names("QQClient_10000", names)
+
+    await _assert_quota_reply(app, "/quota", "drawing 剩余额度：\n  draw: 5.00 元")
+
+
+@respx.mock()
+async def test_quota_command_lists_candidates_when_no_default_has_quota(app: App, mocker):
+    """有多个额度候选时提示已启用的模型名和 --all。"""
+    from src.plugins.llm.config import ModelConfig, plugin_config
+    from src.plugins.llm.data_source import set_available_model_names
 
     mocker.patch.object(
         plugin_config,
         "models",
-        [ModelConfig(name="first"), ModelConfig(name="current")],
+        [
+            ModelConfig(name="without-quota"),
+            ModelConfig(name="chat", quota={"provider": "aperture"}),
+            ModelConfig(name="drawing", provider="openai_images", quota={"provider": "aperture"}),
+            ModelConfig(name="hidden", quota={"provider": "aperture"}),
+        ],
     )
-    await set_available_model_names("QQClient_10000", ["first", "current"])
-    await set_model_name("QQClient_10000", "current")
+    await set_available_model_names("QQClient_10000", ["without-quota", "chat", "drawing"])
 
-    async with app.test_matcher() as ctx:
-        adapter = get_adapter(Adapter)
-        bot = ctx.create_bot(base=Bot, adapter=adapter)
-        event = fake_group_message_event_v11(message=Message("/llm quota"))
+    await _assert_quota_reply(
+        app, "/quota", "本群有多个模型配置了额度查询：chat、drawing。请指定模型名，或使用 /quota --all"
+    )
 
-        ctx.receive_event(bot, event)
-        ctx.should_call_send(event, "模型 current 未配置额度查询", True, at_sender=True)
-        ctx.should_finished(quota_cmd)
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("/quota", "broken：额度配置无效：provider 必须是 aperture 或 deepseek"),
+        ("/quota broken", "模型 broken 额度配置无效：provider 必须是 aperture 或 deepseek"),
+        ("/quota --all", "plain：未配置额度查询\n\nbroken：额度配置无效：provider 必须是 aperture 或 deepseek"),
+    ],
+)
+@respx.mock()
+async def test_quota_command_reports_invalid_config(app: App, mocker, message: str, expected: str):
+    """默认、显式和批量查询均可看到额度配置错误。"""
+    from src.plugins.llm.config import ModelConfig, plugin_config
+    from src.plugins.llm.data_source import set_available_model_names
+
+    mocker.patch.object(
+        plugin_config,
+        "models",
+        [
+            ModelConfig(name="plain"),
+            ModelConfig.model_validate({"name": "broken", "quota": {"provider": "sensitive-provider"}}),
+            ModelConfig.model_validate({"name": "hidden", "quota": {"provider": "aperture", "timeout": "bad"}}),
+        ],
+    )
+    await set_available_model_names("QQClient_10000", ["plain", "broken"])
+
+    await _assert_quota_reply(app, message, expected)
+
+
+async def test_quota_command_reports_when_no_model_configured_for_quota(app: App, mocker):
+    """所有已启用模型都没有额度配置时给出提示。"""
+    from src.plugins.llm.config import ModelConfig, plugin_config
+    from src.plugins.llm.data_source import set_available_model_names
+
+    mocker.patch.object(plugin_config, "models", [ModelConfig(name="plain")])
+    await set_available_model_names("QQClient_10000", ["plain"])
+
+    await _assert_quota_reply(app, "/quota", "本群已启用的模型均未配置额度查询")
 
 
 async def test_llm_quota_denies_group_without_available_models(app: App, mocker):

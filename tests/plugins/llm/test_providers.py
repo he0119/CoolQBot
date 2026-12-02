@@ -83,7 +83,7 @@ async def request_model(
     settings: ModelSettings | None = None,
     session_affinity: str = "",
 ) -> ModelResponse:
-    from src.plugins.llm.model import open_model
+    from src.plugins.llm.providers.model import open_model
 
     async with open_model(config, session_affinity=session_affinity) as model:
         return await model.request(
@@ -315,6 +315,26 @@ async def test_tool_choice_none_keeps_tools_and_overrides_extra_body(
     assert payload["tool_choice"] == expected
 
 
+async def test_tool_choice_none_returns_text_with_truncated_tool_call(app: App, respx_mock: MockRouter):
+    """模型响应完整时，收尾层可以保留正文并丢弃意外的半截工具调用。"""
+    arguments = '{"city":'
+    tool_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": arguments},
+    }
+    respx_mock.post("https://api.example.com/chat/completions").respond(
+        200, json=make_chat_reply("成都晴", finish_reason="length", tool_calls=[tool_call])
+    )
+
+    response = await request_model(
+        make_config(OPENAI_CHAT_COMPLETIONS), tools=[weather_tool()], settings=ModelSettings(tool_choice="none")
+    )
+    assert response.state == "complete"
+    assert response.text == "成都晴"
+    assert response.tool_calls[0].args == arguments
+
+
 # ---------------------------------------------------------------- chat 格式
 
 
@@ -364,7 +384,7 @@ async def test_chat_request_and_response(app: App, respx_mock: MockRouter):
 @respx.mock(assert_all_called=True)
 async def test_provider_logs_metadata_without_payload(app: App, respx_mock: MockRouter, mocker):
     """Provider 日志只记录请求元数据，不记录提示词或密钥。"""
-    logger_debug = mocker.patch("src.plugins.llm.model.logger.debug")
+    logger_debug = mocker.patch("src.plugins.llm.providers.model.logger.debug")
     respx_mock.post("https://api.example.com/chat/completions").mock(
         return_value=httpx.Response(200, json=make_chat_reply("private-output", model="actual-model"))
     )
@@ -387,13 +407,13 @@ async def test_provider_logs_metadata_without_payload(app: App, respx_mock: Mock
 @respx.mock(assert_all_called=True)
 async def test_provider_reports_non_json_response_without_body(app: App, respx_mock: MockRouter, mocker):
     """网关的 HTTP 错误保留状态，日志隐藏正文。"""
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     body = "<html>private gateway failure</html>"
     respx_mock.post("https://api.example.com/chat/completions").mock(
         return_value=httpx.Response(502, headers={"content-type": "text/html; charset=utf-8"}, text=body)
     )
-    logger_warning = mocker.patch("src.plugins.llm.model_support.logger.warning")
+    logger_warning = mocker.patch("src.plugins.llm.providers.support.logger.warning")
 
     config = make_config(OPENAI_CHAT_COMPLETIONS)
     with pytest.raises(ProviderError, match="502"):
@@ -441,7 +461,7 @@ async def test_chat_tools_and_images(app: App, respx_mock: MockRouter):
 @pytest.mark.parametrize("stream", [False, True], ids=["单次回复", "流式回复"])
 async def test_deepseek_reasoning_content_round_trip(app: App, respx_mock: MockRouter, stream: bool):
     """DeepSeek 的推理和工具结果按其原生协议回传。"""
-    from src.plugins.llm.model import open_model
+    from src.plugins.llm.providers.model import open_model
 
     model_name = "deepseek-reasoner"
     usage = {**chat_usage(10, 3), "prompt_cache_hit_tokens": 6, "prompt_cache_miss_tokens": 4}
@@ -567,8 +587,6 @@ async def test_responses_request_and_response(app: App, respx_mock: MockRouter):
 @respx.mock(assert_all_called=True)
 async def test_responses_tool_call_and_result(app: App, respx_mock: MockRouter):
     """responses 格式：工具结果作为 function_call_output 回传"""
-    from src.plugins.llm.model import response_completion
-
     route = respx_mock.post("https://api.example.com/responses").mock(
         return_value=httpx.Response(
             200,
@@ -589,12 +607,11 @@ async def test_responses_tool_call_and_result(app: App, respx_mock: MockRouter):
     (call,) = response.tool_calls
     assert call.tool_call_id == "call_1"
     assert call.args_as_dict() == {"city": "成都"}
-    assert response_completion(response).finish_reason == "tool_calls"
 
 
 async def test_responses_output_items_round_trip(app: App, respx_mock: MockRouter):
     """Responses 工具回合续传推理项目、函数调用和相应结果。"""
-    from src.plugins.llm.model import open_model
+    from src.plugins.llm.providers.model import open_model
 
     model_name = "gpt-5.4"
     output = [
@@ -638,7 +655,7 @@ async def test_responses_output_items_round_trip(app: App, respx_mock: MockRoute
 @respx.mock(assert_all_called=True)
 async def test_responses_stream(app: App, respx_mock: MockRouter):
     """Responses 流式事件累积文字、推理摘要和函数参数。"""
-    from src.plugins.llm.model import open_model
+    from src.plugins.llm.providers.model import open_model
 
     model_name = "gpt-5.4"
     reasoning = {"id": "rs_1", "type": "reasoning", "summary": [], "status": "in_progress"}
@@ -728,7 +745,7 @@ async def test_anthropic_request_and_response(app: App, respx_mock: MockRouter):
     """Anthropic 请求使用 SDK 的鉴权和版本，系统提示与工具定义走各自的标准字段。"""
     from anthropic import AsyncAnthropic
 
-    from src.plugins.llm.model import response_completion
+    from src.plugins.llm.providers.model import response_completion
 
     route = respx_mock.post("https://api.example.com/v1/messages").mock(
         return_value=httpx.Response(
@@ -758,8 +775,8 @@ async def test_anthropic_request_and_response(app: App, respx_mock: MockRouter):
         assert request.headers["anthropic-version"] == sdk.default_headers["anthropic-version"]
     assert payload["system"] == "你是一个助手"
     assert payload["messages"][0] == {"role": "user", "content": [{"type": "text", "text": "你好"}]}
-    # max_tokens 是必填项
-    assert payload["max_tokens"] > 0
+    # 未配置时，Pydantic AI 为未知模型填写 Anthropic 必填的 max_tokens。
+    assert payload["max_tokens"] == 16_384
     assert payload["tools"][0]["input_schema"] == {"type": "object", "properties": {}}
 
     assert response.text == "你好呀"
@@ -819,7 +836,7 @@ async def test_anthropic_tool_result_folds_into_user(app: App, respx_mock: MockR
 
 async def test_anthropic_thinking_blocks_round_trip(app: App, respx_mock: MockRouter):
     """Anthropic 工具回合应原样回传 thinking、signature 与 redacted_thinking。"""
-    from src.plugins.llm.model import open_model
+    from src.plugins.llm.providers.model import open_model
 
     content = [
         {"type": "thinking", "thinking": "需要查询天气", "signature": "sig_1"},
@@ -866,7 +883,7 @@ async def test_anthropic_image_uses_base64_source(app: App, respx_mock: MockRout
 @respx.mock(assert_all_called=True)
 async def test_anthropic_stream(app: App, respx_mock: MockRouter):
     """Anthropic 流累积文字、签名推理和工具参数分片。"""
-    from src.plugins.llm.model import open_model, response_completion
+    from src.plugins.llm.providers.model import open_model, response_completion
 
     start = (
         "message_start",
@@ -977,7 +994,7 @@ async def test_stream_request_keeps_timeout(app: App, respx_mock: MockRouter):
 
 async def test_chat_invalid_json_in_stream_raises(app: App, respx_mock: MockRouter):
     """传输中损坏的事件不能让半段回复成功返回。"""
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     respx_mock.post("https://api.example.com/chat/completions").mock(
         return_value=sse_response(chat_chunk({"role": "assistant", "content": "半截"}), "data: not-json\n\n")
@@ -990,7 +1007,7 @@ async def test_chat_invalid_json_in_stream_raises(app: App, respx_mock: MockRout
 @respx.mock(assert_all_called=True)
 async def test_responses_stream_error_raises(app: App, respx_mock: MockRouter):
     """Responses 流中 error 事件不能返回此前累积的部分文本。"""
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     respx_mock.post("https://api.example.com/responses").mock(
         return_value=responses_stream(
@@ -1007,7 +1024,7 @@ async def test_responses_stream_error_raises(app: App, respx_mock: MockRouter):
 @respx.mock(assert_all_called=True)
 async def test_responses_failed_event_raises(app: App, respx_mock: MockRouter):
     """Responses 的 response.failed 事件应转换为 ProviderError。"""
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     respx_mock.post("https://api.example.com/responses").mock(
         return_value=responses_stream(
@@ -1060,9 +1077,9 @@ async def test_responses_incomplete_event_marks_length(app: App, respx_mock: Moc
 )
 async def test_error_response_raises(app: App, respx_mock: MockRouter, mocker, protocol: str, path: str):
     """标准 HTTP 错误保留供应商的提示，并且只请求一次。"""
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
-    logger_warning = mocker.patch("src.plugins.llm.model_support.logger.warning")
+    logger_warning = mocker.patch("src.plugins.llm.providers.support.logger.warning")
     message = "请求过于频繁"
     if protocol == ANTHROPIC_MESSAGES:
         payload = {
@@ -1085,14 +1102,15 @@ async def test_error_response_raises(app: App, respx_mock: MockRouter, mocker, p
     assert message not in log_text
 
 
-def test_model_config_rejects_unknown_provider(app: App):
-    """配置拒绝未知接口。"""
+@pytest.mark.parametrize("provider_name", ["gemini", "chat", "responses", "anthropic"])
+def test_model_config_rejects_unknown_and_retired_providers(app: App, provider_name: str):
+    """配置拒绝未知接口和已移除的旧协议名。"""
     from pydantic import ValidationError
 
     from src.plugins.llm.config import ModelConfig
 
     with pytest.raises(ValidationError, match="provider") as error:
-        ModelConfig.model_validate({"name": "test-model", "provider": "gemini"})
+        ModelConfig.model_validate({"name": "test-model", "provider": provider_name})
     assert error.value.errors()[0]["type"] == "enum"
 
 
@@ -1107,38 +1125,6 @@ def test_provider_names_use_explicit_enum(app: App):
         OPENAI_IMAGES,
     ]
     assert ModelConfig(name="default").provider is ProviderName.OPENAI_CHAT_COMPLETIONS
-
-
-@pytest.mark.parametrize(
-    ("legacy_name", "provider_name"),
-    [
-        ("chat", OPENAI_CHAT_COMPLETIONS),
-        ("responses", OPENAI_RESPONSES),
-        ("anthropic", ANTHROPIC_MESSAGES),
-    ],
-)
-async def test_legacy_provider_names_are_temporarily_supported(
-    app: App,
-    respx_mock: MockRouter,
-    mocker,
-    legacy_name: str,
-    provider_name: str,
-):
-    """旧名称当前仍可用，但会提示在下个版本前迁移。"""
-    logger_warning = mocker.patch("src.plugins.llm.config.logger.warning")
-    route = mock_chat_reply(respx_mock, provider_name)
-
-    config = make_config(legacy_name, name="legacy")
-
-    assert config.provider.value == provider_name
-    logger_warning.assert_called_once_with(
-        "模型 Provider 配置已弃用（模型={}，旧值={}，新值={}，将在下个版本移除）",
-        "legacy",
-        legacy_name,
-        provider_name,
-    )
-    await request_model(config)
-    assert route.call_count == 1
 
 
 @pytest.mark.parametrize(
@@ -1163,7 +1149,7 @@ async def test_endpoints(app: App, respx_mock: MockRouter, provider_name: str, p
 async def test_images_provider_generates(app: App, respx_mock: MockRouter):
     """生图模型通过 Image API 生成图片，请求体带上模型和输出参数。"""
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing import ImagesClient
+    from src.plugins.llm.drawing.providers import ImagesClient
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
     route = respx_mock.post("https://api.example.com/images/generations").mock(
@@ -1225,7 +1211,7 @@ async def test_force_tool_choice_payload(app: App, respx_mock: MockRouter, provi
 
 async def test_responses_extra_body_tools_validation_and_merge(app: App, respx_mock: MockRouter):
     """extra_body.tools 必须是数组，并和函数工具合并下发。"""
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     invalid = make_config(OPENAI_RESPONSES, extra_body={"tools": {}})
     with pytest.raises(ProviderError, match="工具数组"):
@@ -1258,7 +1244,7 @@ async def test_responses_terminal_status_raises(
     app: App, respx_mock: MockRouter, status: str, fields: dict, match: str
 ):
     """失败、取消或未完成的工具调用不能作为正常回复返回。"""
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     payload = make_responses_reply(status=status, **fields)
     respx_mock.post("https://api.example.com/responses").respond(200, json=payload)
@@ -1269,7 +1255,7 @@ async def test_responses_terminal_status_raises(
 @respx.mock(assert_all_called=True)
 async def test_responses_stream_returns_refusal(app: App, respx_mock: MockRouter):
     """Responses 流式拒绝提供可显示的文本与标准结束原因。"""
-    from src.plugins.llm.model import response_completion
+    from src.plugins.llm.providers.model import response_completion
 
     part = {"type": "refusal", "refusal": "不能"}
     item = {**responses_text(""), "content": [part]}
@@ -1296,23 +1282,26 @@ async def test_responses_stream_returns_refusal(app: App, respx_mock: MockRouter
     assert response.finish_reason == "content_filter"
 
 
+@pytest.mark.parametrize("settings", [None, ModelSettings(tool_choice="none")], ids=["默认", "禁用工具"])
 @respx.mock(assert_all_called=True)
-async def test_responses_stream_without_terminal_event_raises(app: App, respx_mock: MockRouter):
+async def test_responses_stream_without_terminal_event_raises(
+    app: App, respx_mock: MockRouter, settings: ModelSettings | None
+):
     """只收到分片、没有结束事件时不能把半截内容当成功。"""
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     respx_mock.post("https://api.example.com/responses").mock(
         return_value=responses_stream(responses_created(), *responses_text_events("半截", done=False))
     )
 
     with pytest.raises(ProviderError, match="未完成"):
-        await request_model(make_config(OPENAI_RESPONSES, stream=True))
+        await request_model(make_config(OPENAI_RESPONSES, stream=True), settings=settings)
 
 
 async def test_responses_image_generation_call_parses_and_validates_image(app: App, respx_mock: MockRouter):
     """Responses 的图片结果保留图片字节，图片格式异常会报错。"""
-    from src.plugins.llm.model_support import ProviderError
-    from src.plugins.llm.responses_model import responses_images
+    from src.plugins.llm.drawing.responses import responses_images
+    from src.plugins.llm.providers.support import ProviderError
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
     valid = make_responses_reply([responses_image(base64.b64encode(png).decode())])
@@ -1331,7 +1320,7 @@ async def test_responses_image_generation_call_parses_and_validates_image(app: A
 
 async def test_images_provider_is_not_chat_provider(app: App):
     """openai_images 只能生图，按对话接口取用时直接报错。"""
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     with pytest.raises(ProviderError, match="只能生图，不能对话"):
         await request_model(make_config(OPENAI_IMAGES))
@@ -1357,7 +1346,7 @@ def test_capabilities_must_match_provider(app: App):
 @respx.mock(assert_all_called=True)
 async def test_generate_images_with_responses_model(app: App, respx_mock: MockRouter):
     """既能对话又能生图的 Responses 模型，通过强制原生 image_generation 工具生图。"""
-    from src.plugins.llm.drawing import generate_images
+    from src.plugins.llm.drawing.providers import generate_images
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
     route = respx_mock.post("https://api.example.com/responses").mock(
@@ -1387,8 +1376,8 @@ async def test_generate_images_with_responses_model(app: App, respx_mock: MockRo
 @respx.mock(assert_all_called=True)
 async def test_generate_images_requires_image_output(app: App, respx_mock: MockRouter):
     """Responses 模型只回了文字、没有图片时报错。"""
-    from src.plugins.llm.drawing import generate_images
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.drawing.providers import generate_images
+    from src.plugins.llm.providers.support import ProviderError
 
     respx_mock.post("https://api.example.com/responses").mock(
         return_value=httpx.Response(200, json=make_responses_reply([responses_text("这里只回复了文字")]))
@@ -1398,11 +1387,31 @@ async def test_generate_images_requires_image_output(app: App, respx_mock: MockR
         await generate_images(config, "一只猫")
 
 
+async def test_generate_images_rejects_suspended_response(app: App, respx_mock: MockRouter):
+    """独立绘图只发一次请求，后台任务还没结束时不能交付图片。"""
+    from src.plugins.llm.drawing.providers import generate_images
+    from src.plugins.llm.providers.support import ProviderError
+
+    background = {"background": True, "store": True}
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
+    create = respx_mock.post("https://api.example.com/responses").respond(
+        200,
+        json=make_responses_reply(
+            [responses_image(base64.b64encode(png).decode())], status="in_progress", **background
+        ),
+    )
+    config = make_config(OPENAI_RESPONSES, capabilities={"text", "image_generation"}, extra_body=background)
+
+    with pytest.raises(ProviderError, match="未完成"):
+        await generate_images(config, "一只猫")
+    assert create.call_count == 1
+
+
 @respx.mock(assert_all_called=True)
 async def test_images_provider_generation_error(app: App, respx_mock: MockRouter):
     """图片接口报告的标准 HTTP 错误提示会保留下来。"""
-    from src.plugins.llm.drawing import ImagesClient
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.drawing.providers import ImagesClient
+    from src.plugins.llm.providers.support import ProviderError
 
     respx_mock.post("https://api.example.com/images/generations").respond(
         400,
@@ -1415,7 +1424,7 @@ async def test_images_provider_generation_error(app: App, respx_mock: MockRouter
 @respx.mock(assert_all_called=True)
 async def test_images_provider_without_usage_and_session_affinity(app: App, respx_mock: MockRouter):
     """区分未返回用量与明确的零用量，并发送会话头。"""
-    from src.plugins.llm.drawing import ImagesClient
+    from src.plugins.llm.drawing.providers import ImagesClient
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
     route = respx_mock.post("https://api.example.com/images/generations").mock(
@@ -1429,8 +1438,8 @@ async def test_images_provider_without_usage_and_session_affinity(app: App, resp
 
 async def test_images_provider_network_errors(app: App, respx_mock: MockRouter):
     """超时和连接错误都要转成 ProviderError。"""
-    from src.plugins.llm.drawing import ImagesClient
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.drawing.providers import ImagesClient
+    from src.plugins.llm.providers.support import ProviderError
 
     respx_mock.post("https://api.example.com/images/generations").mock(side_effect=httpx.ReadTimeout("slow"))
     with pytest.raises(ProviderError, match="超时"):

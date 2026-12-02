@@ -17,7 +17,6 @@ from nonebot_plugin_alconna import (
     Args,
     CommandMeta,
     Extension,
-    Image,
     Match,
     MsgId,
     Option,
@@ -25,24 +24,23 @@ from nonebot_plugin_alconna import (
     UniMessage,
     on_alconna,
 )
-from nonebot_plugin_alconna.builtins.extensions.reply import ReplyRecordExtension
 from nonebot_plugin_alconna.builtins.extensions.telegram import TelegramSlashExtension
 from nonebot_plugin_user import UserSession
 
 from src.utils.permission import SuperUserShortcutExtension
 
-from .config import ModelCapability, plugin_config
-from .content import extract_dialogue_content, extract_follow_up, fetch_message_images
-from .data_source import get_available_model_names, get_model_name, get_tts_model
-from .draw import ImageOptions, draw_options, handle_draw
-from .draw import draw_cmd as draw_cmd
-from .model_support import ProviderError
+from ..config import ModelCapability, plugin_config
+from ..data_source import get_available_model_names, get_model_name, get_tts_model
+from ..drawing.command import ImageOptions, draw_options, handle_draw
+from ..providers.support import ProviderError
+from ..rules import MENTION_RULE, NON_PRIVATE_RULE, is_follow_up_message
+from .content import extract_dialogue_content, extract_follow_up
 from .reply import ReplySender, send_reaction
-from .rules import MENTION_RULE, NON_PRIVATE_RULE
 
 if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryImage
 
+    from ..schemas import Completion
     from .handler import LLMHandler
 
 chat_command = Alconna(
@@ -69,7 +67,6 @@ chat_cmd = on_alconna(
     rule=NON_PRIVATE_RULE,
     permission=MESSAGE,
     extensions=[
-        ReplyRecordExtension(),
         TelegramSlashExtension(),
         SuperUserShortcutExtension(),
     ],
@@ -95,7 +92,7 @@ class MentionChatExtension(Extension):
         bot: Bot,
         use_origin: bool = False,
     ) -> UniMessage | None:
-        """为空的纯回复提供占位消息，使其仍能进入命令包装与回复记录流程。"""
+        """为空的纯回复提供占位消息，让处理器仍能读取其引用。"""
         try:
             if event.get_message():
                 return None
@@ -117,7 +114,6 @@ llm_mention = on_alconna(
     priority=15,
     block=True,
     extensions=[
-        ReplyRecordExtension(),
         MentionChatExtension(),
         SuperUserShortcutExtension(),
     ],
@@ -130,6 +126,10 @@ class LLMSetupError(ValueError):
     def __init__(self, message: str, *, at_sender: bool = False) -> None:
         super().__init__(message)
         self.at_sender = at_sender
+
+
+class LLMRequestError(RuntimeError):
+    """一次模型请求失败，错误消息可直接发给用户。"""
 
 
 @dataclass
@@ -177,7 +177,7 @@ async def _create_dialogue(
 
     image_tool = None
     if allow_image:
-        from .tools.image import ImageToolOptions
+        from ..drawing.tool import ImageToolOptions
 
         try:
             image_tool = ImageToolOptions(image_options.name, image_options.requirements())
@@ -208,7 +208,6 @@ async def _handle_dialogue_command(
     event: Event,
     state: T_State,
     msg_id: MsgId,
-    ext: ReplyRecordExtension,
     user: UserSession,
     content: Match[UniMessage],
     model_name: Query[str],
@@ -232,16 +231,17 @@ async def _handle_dialogue_command(
 
     if image_options.supplied and not allow_image:
         await finish("图片参数仅可用于 /draw、/chat -d 或 /chat -i", at_sender=not quote_reply)
-    try:
-        text, images = await extract_dialogue_content(content, msg_id, ext, bot, event, state)
-    except ValueError as error:
-        await finish(str(error), at_sender=not quote_reply)
+    material = await extract_dialogue_content(content.result if content.available else UniMessage(), event, bot, state)
 
-    if not text and not images:
+    if not material.available:
+        if material.warning:
+            await finish(material.warning, at_sender=not quote_reply)
         if quote_reply:
             await finish("你想问什么呢？")
         command = "agent" if enable_tools else "chat"
         await finish(f"你想问什么呢？输入 /{command} -h 查看用法", at_sender=True)
+    if material.warning:
+        await UniMessage.text(f"{material.warning}。将继续使用已读取的内容。").send(reply_to=msg_id)
 
     try:
         dialogue = await _create_dialogue(
@@ -256,17 +256,18 @@ async def _handle_dialogue_command(
     except LLMSetupError as error:
         await finish(str(error), at_sender=error.at_sender)
 
-    if use_context.result:
-        if quote_reply:
-            await _handle_with_context(dialogue, text, images, message_id=msg_id)
+    text, images = material.text, material.images or None
+    try:
+        if use_context.result:
+            await _handle_with_context(dialogue, text, images, message_id=msg_id if quote_reply else None)
+        elif quote_reply:
+            completion = await _ask(dialogue.handler, text, images, message_id=msg_id)
+            await dialogue.sender.send(completion, reply_to=msg_id)
         else:
-            await _handle_with_context(dialogue, text, images, finish_matcher=matcher)
-    elif quote_reply:
-        completion = await _ask(dialogue.handler, text, images, message_id=msg_id)
-        await dialogue.sender.send(completion, reply_to=msg_id)
-    else:
-        completion = await _ask(dialogue.handler, text, images, finish_matcher=matcher)
-        await dialogue.sender.send(completion)
+            completion = await _ask(dialogue.handler, text, images)
+            await dialogue.sender.send(completion)
+    except LLMRequestError as error:
+        await finish(str(error), at_sender=True)
 
 
 def _register_chat_handler(matcher: type[Matcher], *, quote_reply: bool = False) -> None:
@@ -276,7 +277,6 @@ def _register_chat_handler(matcher: type[Matcher], *, quote_reply: bool = False)
         event: Event,
         state: T_State,
         msg_id: MsgId,
-        ext: ReplyRecordExtension,
         user: UserSession,
         content: Match[UniMessage],
         model_name: Query[str] = Query("model.model"),
@@ -302,7 +302,6 @@ def _register_chat_handler(matcher: type[Matcher], *, quote_reply: bool = False)
                 event,
                 state,
                 msg_id,
-                ext,
                 user,
                 content,
                 use_context=use_context.result,
@@ -316,7 +315,6 @@ def _register_chat_handler(matcher: type[Matcher], *, quote_reply: bool = False)
             event,
             state,
             msg_id,
-            ext,
             user,
             content,
             model_name,
@@ -340,7 +338,6 @@ async def _handle_with_context(
     images: "list[BinaryImage] | None",
     *,
     message_id: str | None = None,
-    finish_matcher: type[Matcher] = chat_cmd,
 ) -> None:
     """多轮对话
 
@@ -349,7 +346,7 @@ async def _handle_with_context(
     from nonebot_plugin_waiter import prompt
 
     handler, sender = dialogue.handler, dialogue.sender
-    completion = await _ask(handler, text, images, message_id=message_id, finish_matcher=finish_matcher)
+    completion = await _ask(handler, text, images, message_id=message_id)
     await sender.send(completion, reply_to=message_id or False)
 
     while True:
@@ -357,6 +354,7 @@ async def _handle_with_context(
             "继续对话吧（发送「结束」结束对话，「回滚」撤销上一轮）",
             handler=extract_follow_up,
             timeout=plugin_config.context_timeout,
+            rule=is_follow_up_message,
         )
         if received is None:
             await UniMessage.text("等待超时，已结束对话").finish()
@@ -371,20 +369,18 @@ async def _handle_with_context(
             else:
                 await UniMessage.text("当前没有可回滚的对话").send()
             continue
-        try:
-            reply_images = await fetch_message_images(reply.get(Image), reply_event, reply_bot, reply_state)
-        except ValueError as e:
-            await finish_matcher.finish(str(e), at_sender=True)
-        if not message and not reply_images:
+        material = await extract_dialogue_content(reply, reply_event, reply_bot, reply_state)
+        if not material.available:
+            await UniMessage.text(material.warning or "这条消息没有可用的文字或图片").send(reply_to=reply_message_id)
             continue
+        if material.warning:
+            await UniMessage.text(f"{material.warning}。将继续使用已读取的内容。").send(reply_to=reply_message_id)
 
-        completion = await _ask(
-            handler,
-            message,
-            reply_images or None,
-            message_id=reply_message_id,
-            finish_matcher=finish_matcher,
-        )
+        try:
+            completion = await _ask(handler, material.text, material.images or None, message_id=reply_message_id)
+        except LLMRequestError as error:
+            await UniMessage.text(str(error)).send(reply_to=reply_message_id)
+            continue
         await sender.send(completion)
 
 
@@ -409,9 +405,8 @@ async def _ask(
     images: "list[BinaryImage] | None",
     *,
     message_id: str | None = None,
-    finish_matcher: type[Matcher] = chat_cmd,
-):
-    """请求模型，失败时结束当前会话并提示原因"""
+) -> "Completion":
+    """请求模型，失败时提供可发送给用户的原因。"""
     await send_reaction("thinking", message_id=message_id)
 
     async def notify_request_wait(count: int, request_count: int, tool_call_count: int) -> None:
@@ -419,22 +414,17 @@ async def _ask(
 
     try:
         completion = await handler.ask(text, images, on_request_wait=notify_request_wait)
-    except ProviderError as e:
-        logger.warning("LLM 调用失败（会话={}，错误类型=ProviderError，错误={}）", handler.log_id, e)
+    except Exception as error:
+        if isinstance(error, (ProviderError, ValueError)):
+            logger.warning("LLM 调用失败（会话={}，错误类型={}，错误={}）", handler.log_id, type(error).__name__, error)
+            message = f"调用失败：{error}" if isinstance(error, ProviderError) else str(error)
+        else:
+            logger.opt(exception=error).error(
+                "大模型调用出现未预期的错误（会话={}，错误类型={}）", handler.log_id, type(error).__name__
+            )
+            message = "调用失败，请稍后重试"
         await send_reaction("fail", message_id=message_id)
-        await finish_matcher.finish(f"调用失败：{e}", at_sender=True)
-    except ValueError as e:
-        logger.warning("LLM 调用失败（会话={}，错误类型=ValueError，错误={}）", handler.log_id, e)
-        await send_reaction("fail", message_id=message_id)
-        await finish_matcher.finish(str(e), at_sender=True)
-    except Exception as e:
-        logger.opt(exception=e).error(
-            "大模型调用出现未预期的错误（会话={}，错误类型={}）",
-            handler.log_id,
-            type(e).__name__,
-        )
-        await send_reaction("fail", message_id=message_id)
-        await finish_matcher.finish("调用失败，请稍后重试", at_sender=True)
+        raise LLMRequestError(message) from error
 
     await send_reaction("done", message_id=message_id)
     return completion

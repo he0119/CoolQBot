@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 def _get_bot_version() -> str:
-    pyproject = Path(__file__).resolve().parents[3] / "pyproject.toml"
+    pyproject = Path(__file__).resolve().parents[4] / "pyproject.toml"
     try:
         with pyproject.open("rb") as file:
             return str(tomllib.load(file)["project"]["version"])

@@ -16,7 +16,7 @@ require("nonebot_plugin_user")
 require("nonebot_plugin_waiter")
 require("nonebot_plugin_alconna")
 
-from .dialogue import chat_cmd, chat_command, llm_mention
+from .chat.command import chat_cmd, chat_command, llm_mention
 from .management import llm_cmd
 
 __plugin_meta__ = PluginMetadata(

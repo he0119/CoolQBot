@@ -1,39 +1,33 @@
-"""原生 OpenAI Responses 模型和生图工具。"""
+"""OpenAI Responses 的绘图参数和图片生成。"""
 
 from __future__ import annotations
 
 from binascii import Error as Base64Error
 from typing import TYPE_CHECKING, Any, cast
 
-from openai import AsyncOpenAI
 from pydantic_ai.messages import FilePart, ModelRequest, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
-from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.native_tools import ImageGenerationTool
-from pydantic_ai.providers.openai import OpenAIProvider
 
-from .drawing_options import (
+from ..providers.support import ImageResponseError, ProviderError
+from ..schemas import image_from_bytes
+from .openai_limits import supports_official_image_edits, uses_official_image_api
+from .options import (
     ANIMATION_FIELDS,
     GeneratedImages,
     ImageCapabilities,
     configured_image_defaults,
     declared_options_error,
 )
-from .model_support import ImageResponseError, ProviderError
-from .openai_image_limits import supports_official_image_edits, uses_official_image_api
-from .schemas import image_from_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    import httpx2
     from pydantic_ai.messages import BinaryImage, ModelMessage, ModelResponse
-    from pydantic_ai.models.openai import OpenAIResponsesModelSettings
     from pydantic_ai.native_tools import OpenAIImageGenerationToolSettings
-    from pydantic_ai.settings import ModelSettings
 
-    from .config import ModelConfig
-    from .drawing_options import ImageRequestOptions
+    from ..config import ModelConfig
+    from .options import ImageRequestOptions
 
 
 _IMAGE_TOOL = "image_generation"
@@ -88,32 +82,6 @@ def prepare_responses_chat_model(config: ModelConfig) -> ModelConfig:
             else:
                 body.pop("tool_choice")
     return config
-
-
-def responses_settings(settings: ModelSettings, _params: ModelRequestParameters) -> ModelSettings:
-    result = cast("OpenAIResponsesModelSettings", settings.copy())
-    result.setdefault("openai_store", False)
-    extra_body = settings.get("extra_body")
-    body = extra_body.copy() if isinstance(extra_body, dict) else {}
-    if isinstance(store := body.get("store"), bool):
-        result["openai_store"] = store
-        del body["store"]
-    if isinstance(background := body.get("background"), bool):
-        result["openai_background"] = background
-        del body["background"]
-    native_tools = body.pop("tools", [])
-    if not isinstance(native_tools, list):
-        raise ProviderError("Responses extra_body.tools 必须为工具数组")
-    if native_tools:
-        # 这里是服务商的标准工具声明，模型会把它们和原生函数工具一起发送。
-        result["openai_native_tools"] = [*result.get("openai_native_tools", ()), *native_tools]
-    result["extra_body"] = body
-    return result
-
-
-def build_responses_model(config: ModelConfig, client: httpx2.AsyncClient) -> OpenAIResponsesModel:
-    sdk = AsyncOpenAI(base_url=config.base_url, api_key=config.api_key or "unused", max_retries=0, http_client=client)
-    return OpenAIResponsesModel(config.model, provider=OpenAIProvider(openai_client=sdk))
 
 
 def responses_images(response: ModelResponse) -> GeneratedImages:
@@ -191,7 +159,7 @@ async def generate_responses_images(
     images: list[BinaryImage] | None = None,
     history: Sequence[ModelMessage] = (),
 ) -> GeneratedImages:
-    from .model import open_model, user_prompt
+    from ..providers.model import open_model, user_prompt
 
     if images and "vision" not in config.capabilities:
         raise ProviderError("未声明 vision 能力，不能使用参考图")

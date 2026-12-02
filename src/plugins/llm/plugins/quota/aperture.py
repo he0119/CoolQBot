@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel
 
-from ...config import ApertureQuotaConfig
+from ...config import ApertureQuotaConfig, plugin_config
 from .base import QuotaItem, QuotaProvider, QuotaResult
 
 
@@ -26,6 +26,11 @@ class ApertureQuotaProvider(QuotaProvider):
 
     config: ApertureQuotaConfig
     endpoint_path = "/api/quotas"
+
+    @property
+    def default_base_url(self) -> str:
+        """优先查询全局配置的共享网关。"""
+        return plugin_config.base_url or self.model.base_url
 
     @property
     def result_selector(self) -> str:

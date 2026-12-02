@@ -134,6 +134,56 @@ async def test_models_can_be_enabled_and_disabled_incrementally(app: App, mocker
     assert await get_available_model_names("QQClient_10000") == []
 
 
+@pytest.mark.parametrize("keep_fallback", [False, True])
+async def test_revoking_a_retired_model_clears_saved_access_and_choices(app: App, mocker, keep_fallback: bool):
+    """模型下线期间仍可撤销授权，恢复上线后需要重新启用。"""
+    from src.plugins.llm import data_source
+    from src.plugins.llm.config import ModelCapability, ModelConfig, ProviderName, plugin_config
+
+    session_id = "QQClient_10000"
+    capabilities = {ModelCapability.TEXT, ModelCapability.VISION, ModelCapability.IMAGE_GENERATION}
+    retired = ModelConfig(name="retired", provider=ProviderName.OPENAI_RESPONSES, capabilities=capabilities)
+    fallback = ModelConfig(name="fallback", provider=ProviderName.OPENAI_RESPONSES, capabilities=capabilities)
+    remaining = [fallback] if keep_fallback else []
+    remaining_names = [model.name for model in remaining]
+    mocker.patch.object(plugin_config, "models", [*remaining, retired])
+    await data_source.set_available_model_names(session_id, [*remaining_names, retired.name])
+    await data_source.set_model_name(session_id, retired.name)
+    await data_source.set_zssm_model_name(session_id, retired.name)
+    await data_source.set_zssm_vision_model_name(session_id, retired.name)
+    await data_source.set_image_model_name(session_id, retired.name)
+
+    mocker.patch.object(plugin_config, "models", remaining)
+    with pytest.raises(ValueError, match="未配置的模型：retired"):
+        await data_source.enable_model_names(session_id, [retired.name])
+    with pytest.raises(ValueError, match="未配置的模型：retired"):
+        await data_source.disable_model_names("QQClient_20000", [retired.name])
+    with pytest.raises(ValueError, match=r"^未配置的模型：unknown$"):
+        await data_source.disable_model_names(session_id, [retired.name, "unknown", "unknown"])
+
+    load_config = mocker.spy(data_source, "_load_config")
+    assert await data_source.disable_model_names(session_id, [retired.name]) == remaining_names
+    load_config.assert_awaited_once()
+
+    mocker.patch.object(plugin_config, "models", [*remaining, retired])
+    config = await data_source._get_config(session_id)
+    assert config is not None
+    assert config.available_models == (remaining_names or None)
+    assert config.model_name == (fallback.name if keep_fallback else None)
+    assert config.zssm_model is None
+    assert config.zssm_vision_model is None
+    assert config.image_model is None
+
+    overview = await data_source.get_model_overview(session_id)
+    expected = fallback.name if keep_fallback else ""
+    assert overview.available_model_names == remaining_names
+    assert overview.model_name == expected
+    assert overview.zssm_model_name == expected
+    assert overview.zssm_vision_model_name == expected
+    assert overview.image_model_name == expected
+    assert await data_source.enable_model_names(session_id, [retired.name]) == [*remaining_names, retired.name]
+
+
 async def test_text_capability_controls_default_and_zssm_models(app: App, mocker):
     """仅视觉模型可启用，但不会承担默认对话或解释文本。"""
     from src.plugins.llm.config import ModelConfig, plugin_config
@@ -202,7 +252,7 @@ async def test_set_available_models_rejects_unknown_and_empty_lists(app: App, mo
 
 
 async def test_model_overview_reads_group_config_once(app: App, mocker):
-    """模型列表所需设置通过一次群配置查询完成。"""
+    """查询一次群配置，读取视觉模型属性时才选择视觉模型。"""
     from src.plugins.llm import data_source
     from src.plugins.llm.config import ModelConfig, plugin_config
 
@@ -220,16 +270,33 @@ async def test_model_overview_reads_group_config_once(app: App, mocker):
     await data_source.set_zssm_model_name("QQClient_10000", "default")
     await data_source.set_zssm_vision_model_name("QQClient_10000", "vision")
     get_config = mocker.spy(data_source, "_get_config")
+    resolve_vision = mocker.spy(data_source, "_resolve_zssm_vision_model_name")
 
     overview = await data_source.get_model_overview("QQClient_10000")
 
-    assert overview == data_source.GroupModelOverview(
-        available_model_names=["default", "explain", "vision"],
-        model_name="explain",
-        zssm_model_name="default",
-        zssm_vision_model_name="vision",
-    )
+    resolve_vision.assert_not_called()
+    assert overview.available_model_names == ["default", "explain", "vision"]
+    assert overview.model_name == "explain"
+    assert overview.zssm_model_name == "default"
+    assert overview.image_model_name == ""
+    assert overview.zssm_vision_model_name == "vision"
+    resolve_vision.assert_called_once_with("vision", ["default", "explain", "vision"])
     get_config.assert_awaited_once_with("QQClient_10000")
+
+
+async def test_zssm_model_follows_default_from_the_same_group_config(app: App, mocker):
+    """解释模型回退到群组的默认对话模型时只查一次群组设置。"""
+    from src.plugins.llm import data_source
+    from src.plugins.llm.config import ModelConfig, plugin_config
+
+    session_id = "QQClient_10000"
+    mocker.patch.object(plugin_config, "models", [ModelConfig(name="first"), ModelConfig(name="second")])
+    await data_source.set_available_model_names(session_id, ["first", "second"])
+    await data_source.set_model_name(session_id, "second")
+    get_config = mocker.spy(data_source, "_get_config")
+
+    assert await data_source.get_zssm_model_name(session_id) == "second"
+    get_config.assert_awaited_once_with(session_id)
 
 
 async def test_group_zssm_models_are_independent(app: App, mocker):
@@ -446,7 +513,7 @@ def test_usage_normalizes_across_formats(app: App):
 
 def test_split_content_extracts_think_tags(app: App):
     """兼容把推理内容混在正文 think 标签里的服务商"""
-    from src.plugins.llm.reply import split_content
+    from src.plugins.llm.chat.reply import split_content
     from src.plugins.llm.schemas import Completion
 
     completion = Completion("<think>在想</think>你好", RequestUsage())
@@ -458,7 +525,7 @@ def test_split_content_extracts_think_tags(app: App):
 
 def test_format_output_quotes_multiline_thinking(app: App):
     """推理内容使用 Markdown 引用块，并保留段落结构"""
-    from src.plugins.llm.reply import format_output
+    from src.plugins.llm.chat.reply import format_output
     from src.plugins.llm.schemas import Completion
 
     completion = Completion("回答", RequestUsage(), reasoning="第一段\n\n第二段")
@@ -468,7 +535,7 @@ def test_format_output_quotes_multiline_thinking(app: App):
 
 def test_format_statistics_splits_model_chain(app: App):
     """模型链分行显示，token 用量使用中文标签与千分位"""
-    from src.plugins.llm.reply import format_statistics
+    from src.plugins.llm.chat.reply import format_statistics
     from src.plugins.llm.schemas import Completion
 
     completion = Completion(
@@ -495,13 +562,13 @@ def test_format_statistics_splits_model_chain(app: App):
 )
 async def test_send_reaction_uses_adapter_emoji(app: App, mocker, adapter, status, expected):
     """OneBot V11 使用 emoji ID，其他支持的平台使用 Unicode emoji"""
-    from src.plugins.llm.reply import send_reaction
+    from src.plugins.llm.chat.reply import send_reaction
 
     get_target = mocker.patch(
-        "src.plugins.llm.reply.get_target",
+        "src.plugins.llm.chat.reply.get_target",
         return_value=SimpleNamespace(adapter=adapter, private=False),
     )
-    reaction = mocker.patch("src.plugins.llm.reply.message_reaction")
+    reaction = mocker.patch("src.plugins.llm.chat.reply.message_reaction")
 
     await send_reaction(status, message_id="42")
 
@@ -517,16 +584,16 @@ async def test_send_reaction_sends_qq_thinking_notice(app: App, mocker, message_
     """QQ 适配器不支持 reaction，开始处理时改发普通消息。"""
     from nonebot_plugin_alconna import SupportAdapter
 
-    from src.plugins.llm.reply import QQ_THINKING_NOTICE, send_reaction
+    from src.plugins.llm.chat.reply import QQ_THINKING_NOTICE, send_reaction
 
     mocker.patch(
-        "src.plugins.llm.reply.get_target",
+        "src.plugins.llm.chat.reply.get_target",
         return_value=SimpleNamespace(adapter=SupportAdapter.qq, private=False),
     )
-    reaction = mocker.patch("src.plugins.llm.reply.message_reaction")
+    reaction = mocker.patch("src.plugins.llm.chat.reply.message_reaction")
     message = mocker.Mock()
     message.send = mocker.AsyncMock()
-    text = mocker.patch("src.plugins.llm.reply.UniMessage.text", return_value=message)
+    text = mocker.patch("src.plugins.llm.chat.reply.UniMessage.text", return_value=message)
 
     await send_reaction("thinking", message_id=message_id)
 
@@ -540,14 +607,14 @@ async def test_send_reaction_skips_qq_terminal_status(app: App, mocker, status):
     """QQ 普通消息只提示开始处理，完成和失败仍由最终回复说明。"""
     from nonebot_plugin_alconna import SupportAdapter
 
-    from src.plugins.llm.reply import send_reaction
+    from src.plugins.llm.chat.reply import send_reaction
 
     mocker.patch(
-        "src.plugins.llm.reply.get_target",
+        "src.plugins.llm.chat.reply.get_target",
         return_value=SimpleNamespace(adapter=SupportAdapter.qq, private=False),
     )
-    reaction = mocker.patch("src.plugins.llm.reply.message_reaction")
-    text = mocker.patch("src.plugins.llm.reply.UniMessage.text")
+    reaction = mocker.patch("src.plugins.llm.chat.reply.message_reaction")
+    text = mocker.patch("src.plugins.llm.chat.reply.UniMessage.text")
 
     await send_reaction(status, message_id="42")
 
@@ -559,13 +626,13 @@ async def test_send_reaction_skips_qq_private_message(app: App, mocker):
     """OneBot V11 私聊不支持消息 reaction，直接跳过"""
     from nonebot_plugin_alconna import SupportAdapter
 
-    from src.plugins.llm.reply import send_reaction
+    from src.plugins.llm.chat.reply import send_reaction
 
     mocker.patch(
-        "src.plugins.llm.reply.get_target",
+        "src.plugins.llm.chat.reply.get_target",
         return_value=SimpleNamespace(adapter=SupportAdapter.onebot11, private=True),
     )
-    reaction = mocker.patch("src.plugins.llm.reply.message_reaction")
+    reaction = mocker.patch("src.plugins.llm.chat.reply.message_reaction")
 
     await send_reaction("thinking")
 
@@ -574,9 +641,9 @@ async def test_send_reaction_skips_qq_private_message(app: App, mocker):
 
 async def test_send_reaction_failure_does_not_interrupt_response(app: App, mocker):
     """reaction 不可用时不影响后续模型请求"""
-    from src.plugins.llm.reply import send_reaction
+    from src.plugins.llm.chat.reply import send_reaction
 
-    mocker.patch("src.plugins.llm.reply.get_target", side_effect=RuntimeError("unsupported"))
+    mocker.patch("src.plugins.llm.chat.reply.get_target", side_effect=RuntimeError("unsupported"))
 
     await send_reaction("thinking")
 

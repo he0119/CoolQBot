@@ -28,16 +28,16 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
-from .config import ModelCapability, plugin_config
+from ..config import ModelCapability, plugin_config
+from ..drawing.tool import ImageToolContext, ImageToolOptions, ImageToolTurn
+from ..providers.model import open_model, response_completion, user_prompt
+from ..providers.support import ProviderError
+from ..schemas import Completion, ImageResult
+from ..tools import IMAGE_TOOL_NAME, ToolContext, collect_tools
 from .content import extract_pdf_text
-from .model import open_model, response_completion, user_prompt
-from .model_support import ProviderError
-from .schemas import Completion, ImageResult
-from .tools import IMAGE_TOOL_NAME, ToolContext, collect_tools
-from .tools.image import ImageToolContext, ImageToolOptions, ImageToolTurn
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from pydantic_ai import RunContext
     from pydantic_ai.capabilities.abstract import ValidatedToolArgs, WrapModelRequestHandler, WrapToolExecuteHandler
@@ -66,13 +66,16 @@ LAST_TOOL_REQUEST_PROMPT = (
 )
 """在最后一次允许工具的请求末尾提示模型集中完成查询。"""
 
+_REQUEST_LIMIT_REPLY_MAX_CHARS = 1200
+_REQUEST_LIMIT_REPLY_TRUNCATION = "\n\n……（结果过长，已截断）"
+
 RequestWaitNotifier = Callable[[int, int, int], Awaitable[None]]
 
 
-def _request_limit_reply(messages: Sequence[ModelMessage], model: str) -> ModelResponse:
-    """收尾失败时，按调用标识展示本轮已经取得的结果。"""
+def _completed_tool_result_text(messages: Sequence[ModelMessage]) -> Iterator[str]:
+    """按调用标识配对工具参数与结果，只展示已经返回的调用。"""
     pending: dict[tuple[str, str], deque[ToolCallPart]] = defaultdict(deque)
-    sections = ["模型请求已达到上限，无法继续查询。以下是已经获得的结果，内容可能不完整："]
+    count = 0
     for message in messages:
         for part in message.parts:
             if isinstance(part, ToolCallPart):
@@ -81,8 +84,24 @@ def _request_limit_reply(messages: Sequence[ModelMessage], model: str) -> ModelR
                 calls = pending[(part.tool_name, part.tool_call_id)]
                 arguments = calls.popleft().args_as_dict() if calls else {}
                 params = json.dumps(arguments, ensure_ascii=False)
-                sections.append(f"{len(sections)}. {part.tool_name}（{params}）\n{part.model_response_str()}")
-    text = "\n\n".join(sections) if len(sections) > 1 else "模型请求已达到上限，且没有获得可用的工具结果。"
+                count += 1
+                yield f"\n\n{count}. {part.tool_name}（{params}）\n"
+                yield part.model_response_str()
+
+
+def _request_limit_reply(messages: Sequence[ModelMessage], model: str) -> ModelResponse:
+    """收尾失败时，用有限长度的文字展示本轮已经取得的结果。"""
+    intro = "模型请求已达到上限，无法继续查询。以下是已经获得的结果，内容可能不完整："
+    text = intro
+    for piece in _completed_tool_result_text(messages):
+        remaining = _REQUEST_LIMIT_REPLY_MAX_CHARS - len(text)
+        text += piece[:remaining]
+        if len(piece) > remaining:
+            limit = _REQUEST_LIMIT_REPLY_MAX_CHARS - len(_REQUEST_LIMIT_REPLY_TRUNCATION)
+            text = text[:limit].rstrip() + _REQUEST_LIMIT_REPLY_TRUNCATION
+            break
+    if text == intro:
+        text = "模型请求已达到上限，且没有获得可用的工具结果。"
     return ModelResponse(parts=[TextPart(text)], model_name=model or None, finish_reason="stop")
 
 
@@ -98,7 +117,7 @@ class _TurnPolicy(AbstractCapability[ToolContext]):
     usage: RequestUsage = field(default_factory=RequestUsage)
     model: str = ""
     images: list[BinaryImage] = field(default_factory=list)
-    empty_reply: tuple[Completion, list[ModelMessage]] | None = None
+    empty_reply: tuple[ModelResponse, list[ModelMessage]] | None = None
 
     async def wrap_model_request(
         self, ctx: RunContext[ToolContext], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
@@ -119,19 +138,28 @@ class _TurnPolicy(AbstractCapability[ToolContext]):
             outbound.append(ModelRequest([UserPromptPart(LAST_TOOL_REQUEST_PROMPT)]))
         try:
             response = await handler(replace(request_context, messages=outbound))
-            completion = response_completion(response)
         except ProviderError:
             if not is_final:
                 raise
             logger.warning("LLM 收尾请求失败，使用已取得的工具结果（会话={}）", self.log_id)
             return _request_limit_reply(messages[self.prefix_length :], self.model)
 
+        calls = response.tool_calls
+        if is_final and calls:
+            logger.warning("LLM 忽略收尾回复中的工具调用（会话={}，数量={}）", self.log_id, len(calls))
+            # 清除摘要，防止续聊引用服务端仍留着这些调用的原始回复。
+            response = replace(
+                response,
+                parts=[part for part in response.parts if not isinstance(part, ToolCallPart)],
+                history_digest=None,
+            )
+            calls = []
+        completion = response_completion(response)
         self.usage = self.usage + completion.usage
         self.model = completion.model or self.model
         self.images.extend(completion.images)
-        calls = response.tool_calls
-        if is_final and (calls or not (completion.content.strip() or completion.images)):
-            logger.warning("LLM 收尾回包无效，使用已取得的工具结果（会话={}）", self.log_id)
+        if is_final and not (completion.content.strip() or completion.images):
+            logger.warning("LLM 收尾回复没有正文或图片，使用已取得的工具结果（会话={}）", self.log_id)
             return _request_limit_reply(messages[self.prefix_length :], self.model)
         if calls and not self.has_tools:
             raise ProviderError("当前模式不允许工具调用")
@@ -141,7 +169,7 @@ class _TurnPolicy(AbstractCapability[ToolContext]):
                 response = replace(response, parts=[*response.parts, TextPart(completion.content)])
             else:
                 # 部分服务只返回图片或推理，保留完整回复以便发送。
-                self.empty_reply = (completion, [*ctx.messages[self.prefix_length :], response])
+                self.empty_reply = (response, [*ctx.messages[self.prefix_length :], response])
         return response
 
     async def wrap_tool_execute(
@@ -286,10 +314,12 @@ class LLMHandler:
                 except UnexpectedModelBehavior:
                     if turn.empty_reply is None:
                         raise
-                    completion, new_messages = turn.empty_reply
+                    response, new_messages = turn.empty_reply
                 else:
-                    completion = response_completion(result.response)
+                    response = result.response
                     new_messages = result.new_messages()
+            completion = response_completion(response)
+            finish_reason = response.finish_reason or ""
         except Exception as error:
             if image_turn is None or (image_turn.result is None and not image_turn.error):
                 if isinstance(error, AgentRunError):
@@ -297,6 +327,7 @@ class LLMHandler:
                 raise
             logger.warning("LLM 绘图后文字回复失败（会话={}，错误类型={}）", self.log_id, type(error).__name__)
             completion = Completion("文字回复失败。", turn.usage)
+            finish_reason = ""
             summary = completion.content
             if image_turn.result is not None:
                 generated = image_turn.result
@@ -322,7 +353,7 @@ class LLMHandler:
             "LLM 会话请求完成（会话={}，模型={}，结束原因={}，模型请求={}，工具调用={}，I={}，O={}，C={}，耗时={:.3f}s）",
             self.log_id,
             completion.model,
-            completion.finish_reason,
+            finish_reason,
             turn.request_number,
             turn.run_usage.tool_calls,
             completion.usage.input_tokens,

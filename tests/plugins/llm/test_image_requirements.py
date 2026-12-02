@@ -5,12 +5,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:
-    from src.plugins.llm.image_requirements import ImageRequirements
+    from src.plugins.llm.drawing.requirements import ImageRequirements
 
 
 @pytest.fixture
 def requirements_type() -> type[ImageRequirements]:
-    from src.plugins.llm.image_requirements import ImageRequirements
+    from src.plugins.llm.drawing.requirements import ImageRequirements
 
     return ImageRequirements
 
@@ -20,7 +20,9 @@ def requirements_type() -> type[ImageRequirements]:
     [
         ("画一张1024方形的魔理沙简笔动态头像", "gif", "1024x1024"),
         ("设计一张128像素见方的动态贴纸", "gif", "128x128"),
+        ("画一张 960 像素见方的动态贴纸", "gif", "960x960"),
         ("渲染一张 640 × 480 的 WebP 横幅", "webp", "640x480"),
+        ("输出 1536×1024 的 WebP 横幅", "webp", "1536x1024"),
         ("导出 PNG，宽320像素、高240像素的宣传图", "png", "320x240"),
         ("Make an animated icon, 96px square", "gif", "96x96"),
         ("画一张4:3，尺寸960×720的JPG横幅", "jpeg", "960x720"),
@@ -42,10 +44,31 @@ def test_infers_legacy_formats_and_sizes(requirements_type: type[ImageRequiremen
         "Make an icon, not a 12 frame animated GIF",
         "画一张印着「12 帧 16:9 的高清 GIF」的海报",
         "画一张写有 '960x960 PNG' 的牌子",
+        "画一个支持 PNG 和 JPEG 的文件转换器界面",
+        "Draw a converter that supports PNG and JPEG",
+        "画一张 PNG、JPEG 格式对比海报",
+        "画一张标注 1920x1080 和 1280x720 的分辨率对比图",
+        "画一张对比 16:9 和 4:3 的电视的海报",
     ],
 )
 def test_ignores_subject_and_excluded_requirements(requirements_type: type[ImageRequirements], prompt):
     assert requirements_type().with_prompt(prompt) == requirements_type()
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        ("画一个支持输出 PNG，JPEG 的文件转换器界面，请导出 WebP", {"output_format": "webp"}),
+        ("画一张 640x480 的海报，里面有 PNG 和 JPEG 图标，请导出 WebP", {"output_format": "webp", "size": "640x480"}),
+        ("画一张对比 640x480 和 1280x720 的屏幕的海报，输出 960x720 PNG", {"output_format": "png", "size": "960x720"}),
+        ("画一张海报，里面标注 16:9 和 4:3，输出比例 9:16", {"aspect_ratio": (9, 16)}),
+        ("背景文字写着 6 帧和 12 帧，输出 8 帧的 GIF", {"output_format": "gif", "frame_count": 8}),
+        ("画一张 GIF，显示 32 帧和 64 帧的时间线", {"output_format": "gif"}),
+        ("画一个显示 12:30 和 14:30 的 PNG 闹钟", {"output_format": "png"}),
+    ],
+)
+def test_infers_output_specifications_alongside_subject_details(requirements_type, prompt, expected):
+    assert requirements_type().with_prompt(prompt) == requirements_type(**expected)
 
 
 def test_recognizes_affirmed_requirements_next_to_negation_or_clock(requirements_type: type[ImageRequirements]):
@@ -94,7 +117,7 @@ def test_static_pixels_take_precedence_over_described_hd(requirements_type: type
 
 
 def test_hd_size_conflict_depends_on_effective_format(requirements_type: type[ImageRequirements]):
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     options = requirements_type.from_options(size="960x960", hd=True)
     assert options.with_prompt("画一张 12 帧的 GIF 动图") == requirements_type(
@@ -118,7 +141,7 @@ def test_hd_size_conflict_depends_on_effective_format(requirements_type: type[Im
     ],
 )
 def test_prompt_reports_compatibility_errors(requirements_type: type[ImageRequirements], prompt, error):
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     with pytest.raises(ProviderError, match=error):
         requirements_type().with_prompt(prompt)
@@ -134,7 +157,7 @@ def test_prompt_reports_compatibility_errors(requirements_type: type[ImageRequir
     ],
 )
 def test_options_report_compatibility_errors(requirements_type: type[ImageRequirements], options, error):
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     with pytest.raises(ProviderError, match=error):
         requirements_type.from_options(**options)
@@ -161,6 +184,7 @@ def test_follow_up_can_update_inherited_gif_frames_and_switch_to_static(requirem
     static = longer.follow_up("这次改成 PNG")
     assert static == requirements_type(output_format="png", size="960x960")
     assert static.follow_up("背景加上 12 帧动画的文字") == static
+    assert longer.follow_up("背景加上 6 帧和 18 帧两个文字标签") == longer
     assert static.follow_up("改成 10 帧的 GIF") == requirements_type(
         output_format="gif", size="960x960", frame_count=10
     )
@@ -173,7 +197,7 @@ def test_follow_up_clears_hd_when_fixed_pixels_are_incompatible_with_static(requ
 
 
 def test_follow_up_rejects_conflicts_in_the_current_turn(requirements_type: type[ImageRequirements]):
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
 
     initial = requirements_type(output_format="gif", size="960x960", frame_count=8)
     with pytest.raises(ProviderError, match="图片描述的宽高比 16:9 与尺寸 960x720 冲突"):

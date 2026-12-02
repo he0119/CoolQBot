@@ -35,7 +35,7 @@ def _load(name: str):
     return plugin
 
 
-@pytest.mark.parametrize("scenario", ["bad-chat", "bad-image", "all-invalid-models"])
+@pytest.mark.parametrize("scenario", ["bad-chat", "bad-image", "bad-quota", "all-invalid-models"])
 def test_independent_model_loading(tmp_path: Path, scenario: str):
     logs = _run_probe(scenario, tmp_path)
     if scenario == "bad-chat":
@@ -55,13 +55,17 @@ async def _probe_model_loading(scenario: str, data_dir: Path):
     bad_image = {
         "name": "sensitive-model-input",
         "api_key": "sensitive-model-key",
-        "provider": "chat",
+        "provider": "openai_chat_completions",
         "capabilities": ["image_generation"],
     }
     if scenario == "bad-chat":
         models = [bad_chat, {"name": "good-image", "provider": "openai_images"}]
     elif scenario == "bad-image":
         models = [{"name": "good-chat"}, bad_image, {"name": "second-chat"}]
+    elif scenario == "bad-quota":
+        models = [
+            {"name": "good-chat", "quota": {"provider": "sensitive-model-input", "api_key": "sensitive-model-key"}}
+        ]
     else:
         models = [bad_chat, bad_image]
 
@@ -78,14 +82,19 @@ async def _probe_model_loading(scenario: str, data_dir: Path):
         assert nonebot.load_plugin(PLUGIN_ROOT + "llm") is None
         return
 
-    _load("llm")
+    plugin = _load("llm")
+    from src.plugins.llm.chat.command import chat_cmd
     from src.plugins.llm.config import ModelCapability, ModelConfig, plugin_config
-    from src.plugins.llm.dialogue import chat_cmd, draw_cmd
+    from src.plugins.llm.drawing.command import draw_cmd
 
-    names = ["good-image"] if scenario == "bad-chat" else ["good-chat", "second-chat"]
+    names = {
+        "bad-chat": ["good-image"],
+        "bad-image": ["good-chat", "second-chat"],
+        "bad-quota": ["good-chat"],
+    }[scenario]
     capability = ModelCapability.IMAGE_GENERATION if scenario == "bad-chat" else ModelCapability.TEXT
-    assert chat_cmd.plugin is not None
-    assert draw_cmd.plugin is not None
+    assert chat_cmd.plugin is plugin
+    assert draw_cmd.plugin is plugin
     assert plugin_config.get_model_names() == names
     for name in names:
         assert isinstance(plugin_config.get_model(name), ModelConfig)

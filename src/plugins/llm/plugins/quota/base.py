@@ -8,10 +8,9 @@ from typing import TYPE_CHECKING
 from urllib.parse import urljoin
 
 import httpx
-from pydantic import ValidationError
 
 from ...config import plugin_config
-from ...model_support import USER_AGENT
+from ...providers.support import USER_AGENT
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -53,15 +52,23 @@ class QuotaProvider(ABC):
         self.model = model
 
     @property
+    def default_base_url(self) -> str:
+        """模型的实际服务地址，与自动复用的模型密钥配对。"""
+        return self.model.base_url or plugin_config.base_url
+
+    @property
     def api_url(self) -> str:
         """解析完整的额度查询地址。"""
         if self.config.api_url:
             return self.config.api_url
 
-        base_url = plugin_config.base_url or self.model.base_url
-        if base_url:
+        base_url = self.default_base_url
+        if not base_url:
+            raise QuotaError("额度查询未配置 API 地址或 LLM__BASE_URL")
+        try:
             return urljoin(base_url, self.endpoint_path)
-        raise QuotaError("额度查询未配置 API 地址或 LLM__BASE_URL")
+        except ValueError:
+            raise QuotaError("额度查询接口地址无效") from None
 
     def build_headers(self) -> dict[str, str]:
         """构造请求头。"""
@@ -104,10 +111,12 @@ class QuotaProvider(ABC):
                 )
                 response.raise_for_status()
                 return self.parse_response(response.json())
-        except httpx.TimeoutException as e:
-            raise QuotaError("额度查询超时，请稍后再试") from e
-        except (httpx.HTTPError, ValidationError, ValueError) as e:
-            raise QuotaError("获取额度信息失败，请稍后再试") from e
+        except httpx.TimeoutException:
+            raise QuotaError("额度查询超时，请稍后再试") from None
+        except (httpx.InvalidURL, httpx.UnsupportedProtocol):
+            raise QuotaError("额度查询接口或代理地址无效") from None
+        except (httpx.HTTPError, ValueError):
+            raise QuotaError("获取额度信息失败，请稍后再试") from None
 
     async def query(self) -> QuotaResult:
         """查询并筛选当前模型的额度信息。"""

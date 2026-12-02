@@ -13,6 +13,7 @@ from nonebot_plugin_user import UserSession
 from src.utils.helpers import admin_permission
 from src.utils.permission import SUPERUSER
 
+from .chat.tts import TTSError, get_tts_models
 from .config import ModelCapability, plugin_config
 from .data_source import (
     clear_available_model_names,
@@ -21,7 +22,6 @@ from .data_source import (
     clear_zssm_vision_model_name,
     disable_model_names,
     enable_model_names,
-    get_available_model_names,
     get_model_overview,
     get_tts_model,
     set_image_model_name,
@@ -31,7 +31,6 @@ from .data_source import (
     set_zssm_vision_model_name,
 )
 from .rules import NON_PRIVATE_RULE
-from .tts import TTSError, get_tts_models
 
 # Discord 原生斜杠无法完整翻译根参数与选项或嵌套管理树；Discord 继续使用普通消息命令。
 llm_cmd = on_alconna(
@@ -176,10 +175,6 @@ async def llm_model_set_handle(
     # 影响整个群组的设置仅管理员可用
     if not await admin_permission()(bot, event):
         await llm_cmd.finish("该指令仅管理员可用", at_sender=True)
-
-    names = await get_available_model_names(user.session_id)
-    if model.result not in names:
-        await llm_cmd.finish(f"本群未启用的模型：{model.result}，可用：{'、'.join(names)}", at_sender=True)
 
     try:
         await set_model_name(user.session_id, model.result)

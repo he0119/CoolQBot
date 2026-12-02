@@ -8,21 +8,21 @@ from typing import TYPE_CHECKING
 
 import httpx2
 from nonebot.log import logger
-from pydantic_ai.messages import BinaryImage, TextPart, ThinkingPart
+from pydantic_ai.messages import BinaryImage, ModelResponse, TextPart, ThinkingPart
 from pydantic_ai.models.wrapper import WrapperModel
 
-from .config import ProviderName
-from .model_support import USER_AGENT, ProviderError, provider_errors
-from .schemas import Completion
+from ..config import ProviderName
+from ..schemas import Completion
+from .support import USER_AGENT, ProviderError, provider_errors
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from pydantic_ai.messages import ModelMessage, ModelResponse, UserContent
+    from pydantic_ai.messages import ModelMessage, UserContent
     from pydantic_ai.models import Model, ModelRequestParameters
     from pydantic_ai.settings import ModelSettings
 
-    from .config import ModelConfig
+    from ..config import ModelConfig
 
 
 def user_prompt(content: str, images: list[BinaryImage] | None) -> str | list[UserContent]:
@@ -45,8 +45,6 @@ def _request_defaults(config: ModelConfig, session_affinity: str) -> ModelSettin
     }
     if config.max_tokens is not None:
         settings["max_tokens"] = config.max_tokens
-    elif config.provider == ProviderName.ANTHROPIC_MESSAGES:
-        settings["max_tokens"] = 4096
     if config.temperature is not None:
         settings["temperature"] = config.temperature
     return settings
@@ -64,23 +62,27 @@ def _disable_raw_tool_choice(settings: ModelSettings, protocol: ProviderName) ->
     settings["extra_body"] = body
 
 
-def _check_response(response: ModelResponse) -> None:
+def _check_response(response: ModelResponse, *, allow_suspended: bool, tools_allowed: bool) -> None:
     if response.finish_reason == "error":
         raise ProviderError("模型请求失败或已取消")
+    if allow_suspended and response.state == "suspended":
+        return
     if response.state != "complete":
         raise ProviderError("模型响应未完成，请重试")
-    if response.tool_calls and response.finish_reason not in {"stop", "tool_call"}:
+    # 已禁止工具的收尾请求会在对话层丢弃意外的调用，保留正文和图片。
+    if tools_allowed and response.tool_calls and response.finish_reason not in {"stop", "tool_call"}:
         raise ProviderError("工具调用尚未完成，请增加 max_tokens 或重试")
 
 
 class _ConfiguredModel(WrapperModel):
     """保留机器人的请求配置、流式消费和错误提示。"""
 
-    def __init__(self, model: Model, config: ModelConfig, session_affinity: str) -> None:
+    def __init__(self, model: Model, config: ModelConfig, session_affinity: str, *, allow_suspended: bool) -> None:
         super().__init__(model)
         self.config = config
         self.session_affinity = session_affinity
         self.defaults = _request_defaults(config, session_affinity)
+        self._allow_suspended = allow_suspended
 
     async def request(
         self,
@@ -89,20 +91,26 @@ class _ConfiguredModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
         settings = self.defaults | (model_settings or {})
+        stream = self.config.stream
         if self.config.provider == ProviderName.OPENAI_RESPONSES:
-            from .responses_model import responses_settings
+            from .responses import responses_settings
 
             settings = responses_settings(settings, model_request_parameters)
+            # Agent 会用同一响应编号的新结果替换旧结果，继续时取完整内容。
+            if messages and isinstance(previous := messages[-1], ModelResponse) and previous.state == "suspended":
+                stream = False
         _disable_raw_tool_choice(settings, self.config.provider)
         with provider_errors(self.session_affinity):
-            if self.config.stream:
-                async with self.wrapped.request_stream(messages, settings, model_request_parameters) as stream:
-                    async for _ in stream:
+            if stream:
+                async with self.wrapped.request_stream(messages, settings, model_request_parameters) as response_stream:
+                    async for _ in response_stream:
                         pass
-                    response = stream.get()
+                    response = response_stream.get()
             else:
                 response = await self.wrapped.request(messages, settings, model_request_parameters)
-        _check_response(response)
+        _check_response(
+            response, allow_suspended=self._allow_suspended, tools_allowed=settings.get("tool_choice") != "none"
+        )
         if response.provider_name == "deepseek" and not response.usage.cache_read_tokens:
             # 原生模型已读取 DeepSeek 的用量字段，合并到机器人显示的缓存计数。
             response.usage.cache_read_tokens = response.usage.details.get("prompt_cache_hit_tokens", 0)
@@ -121,7 +129,7 @@ class _ConfiguredModel(WrapperModel):
 
 def _build_model(config: ModelConfig, client: httpx2.AsyncClient) -> Model:
     if config.provider == ProviderName.OPENAI_RESPONSES:
-        from .responses_model import build_responses_model
+        from .responses import build_responses_model
 
         return build_responses_model(config, client)
     if config.provider == ProviderName.ANTHROPIC_MESSAGES:
@@ -161,7 +169,7 @@ def _build_model(config: ModelConfig, client: httpx2.AsyncClient) -> Model:
 async def open_model(config: ModelConfig, *, session_affinity: str = "", drawing: bool = False) -> AsyncIterator[Model]:
     """同一轮对话中的模型和工具请求共用一个客户端。"""
     if config.provider == ProviderName.OPENAI_RESPONSES and not drawing:
-        from .responses_model import prepare_responses_chat_model
+        from ..drawing.responses import prepare_responses_chat_model
 
         config = prepare_responses_chat_model(config)
 
@@ -178,7 +186,8 @@ async def open_model(config: ModelConfig, *, session_affinity: str = "", drawing
     ) as client:
         with provider_errors(session_affinity):
             model = _build_model(config, client)
-        yield _ConfiguredModel(model, config, session_affinity)
+        # 对话由 Agent 继续暂停的响应，直接绘图只消费完整响应。
+        yield _ConfiguredModel(model, config, session_affinity, allow_suspended=not drawing)
 
 
 def response_completion(response: ModelResponse) -> Completion:
@@ -190,12 +199,10 @@ def response_completion(response: ModelResponse) -> Completion:
     if response.provider_name == "anthropic":
         usage = copy(usage)
         usage.input_tokens = max(0, usage.input_tokens - usage.cache_read_tokens - usage.cache_write_tokens)
-    completion = Completion(
+    return Completion(
         content=text or str(details.get("refusal") or ""),
         reasoning=reasoning,
         usage=usage,
         model=response.model_name or "",
-        finish_reason="tool_calls" if response.tool_calls else (response.finish_reason or ""),
+        images=[image for image in response.files if isinstance(image, BinaryImage)],
     )
-    completion.images = [image for image in response.files if isinstance(image, BinaryImage)]
-    return completion

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import subprocess
@@ -34,6 +35,7 @@ from tests.plugins.llm.test_providers import (
     responses_function_call,
     responses_stream,
     responses_text,
+    responses_text_events,
     responses_usage,
     sse_response,
 )
@@ -72,7 +74,7 @@ def test_plugin_startup_defers_model_packages():
         assert {"pydantic_ai", "openai", "anthropic"}.isdisjoint(sys.modules)
 
         from src.plugins.llm.config import ModelConfig
-        from src.plugins.llm.model import open_model
+        from src.plugins.llm.providers.model import open_model
 
         async def run():
             config = ModelConfig(
@@ -111,7 +113,7 @@ def _close_with_text(ctx: RunContext[None], request: ModelRequestContext) -> Mod
 
 @pytest.mark.parametrize("protocol", [OPENAI_CHAT_COMPLETIONS, OPENAI_RESPONSES, ANTHROPIC_MESSAGES])
 async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: MockerFixture, protocol: str):
-    from src.plugins.llm.model import open_model
+    from src.plugins.llm.providers.model import open_model
 
     arguments = '{"city":"成都"}'
     model_name = "test-model"
@@ -222,12 +224,129 @@ async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: 
         assert tail_parts[-1] == {"type": "text", "text": "请总结"}
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["普通响应", "流式响应"])
+async def test_agent_retrieves_openai_background_response(app: App, respx_mock: MockRouter, stream: bool):
+    from src.plugins.llm.providers.model import open_model
+
+    url = "https://api.example.com/responses"
+    background = {"background": True, "store": True}
+    first = (
+        responses_stream(responses_created(**background), *responses_text_events("成都", done=False))
+        if stream
+        else httpx.Response(200, json=make_responses_reply(status="queued", background=True, store=True))
+    )
+    create = respx_mock.post(url).mock(return_value=first)
+    retrieve = respx_mock.get(f"{url}/resp_test").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json=make_responses_reply(
+                    [responses_text("成都", status="in_progress")], status="in_progress", background=True, store=True
+                ),
+            ),
+            httpx.Response(
+                200,
+                json=make_responses_reply(
+                    [responses_text("成都晴")], usage=responses_usage(3, 2), background=True, store=True
+                ),
+            ),
+        ]
+    )
+    delays: list[float] = []
+
+    async def record_delay(delay: float) -> None:
+        delays.append(delay)
+
+    config = make_config(OPENAI_RESPONSES, stream=stream, extra_body=background)
+    async with open_model(config, session_affinity="session") as model:
+        with Agent.using_sleep(record_delay):
+            result = await Agent(model).run("天气怎么样", usage_limits=UsageLimits(request_limit=1))
+
+    assert result.output == "成都晴"
+    assert result.response.state == "complete"
+    assert result.response.provider_response_id == "resp_test"
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (3, 2)
+    assert create.call_count == 1
+    assert retrieve.call_count == 2
+    assert len(delays) == 2
+    assert all(delay > 0 for delay in delays)
+    for call in retrieve.calls:
+        assert call.request.url.params["stream"] == "false"
+        assert call.request.headers["x-session-affinity"] == "session"
+    payload = json.loads(create.calls.last.request.content)
+    assert payload["background"] is True
+    assert payload["store"] is True
+    assert payload["stream"] is stream
+
+
+async def test_agent_cancels_openai_background_response(app: App, respx_mock: MockRouter):
+    from src.plugins.llm.providers.model import open_model
+
+    url = "https://api.example.com/responses"
+    background = {"background": True, "store": True}
+    create = respx_mock.post(url).respond(200, json=make_responses_reply(status="queued", background=True, store=True))
+    cancel = respx_mock.post(f"{url}/resp_test/cancel").respond(
+        200, json=make_responses_reply(status="cancelled", background=True, store=True)
+    )
+
+    async def cancel_before_next_request(_delay: float) -> None:
+        raise asyncio.CancelledError
+
+    async with open_model(make_config(OPENAI_RESPONSES, extra_body=background)) as model:
+        with Agent.using_sleep(cancel_before_next_request), pytest.raises(asyncio.CancelledError):
+            await Agent(model).run("天气怎么样")
+
+    assert create.call_count == 1
+    assert cancel.call_count == 1
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["普通响应", "流式响应"])
+async def test_agent_resumes_anthropic_paused_turn(app: App, respx_mock: MockRouter, stream: bool):
+    from src.plugins.llm.providers.model import open_model
+
+    def reply(message_id: str, text: str, stop_reason: str, input_tokens: int) -> httpx.Response:
+        content = {"type": "text", "text": text}
+        if not stream:
+            body = make_anthropic_reply([content], stop_reason=stop_reason, usage={"input_tokens": input_tokens})
+            return httpx.Response(200, json={**body, "id": message_id})
+        start = make_anthropic_reply([], stop_reason=None, usage={"input_tokens": input_tokens, "output_tokens": 0})
+        return anthropic_stream(
+            ("message_start", {"message": {**start, "id": message_id}}),
+            ("content_block_start", {"index": 0, "content_block": {**content, "text": ""}}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": text}}),
+            ("content_block_stop", {"index": 0}),
+            ("message_delta", {"delta": {"stop_reason": stop_reason}, "usage": {"output_tokens": 1}}),
+            ("message_stop", {}),
+        )
+
+    route = respx_mock.post("https://api.example.com/v1/messages").mock(
+        side_effect=[reply("msg_paused", "成都", "pause_turn", 2), reply("msg_completed", "晴", "end_turn", 3)]
+    )
+    config = make_config(ANTHROPIC_MESSAGES, stream=stream, max_tokens=150)
+    async with open_model(config, session_affinity="session") as model:
+        result = await Agent(model).run("天气怎么样", usage_limits=UsageLimits(request_limit=1))
+
+    assert result.output == "成都晴"
+    assert result.response.state == "complete"
+    assert result.response.provider_response_id == "msg_completed"
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (5, 2)
+    assert route.call_count == 2
+    assert all(call.request.headers["x-session-affinity"] == "session" for call in route.calls)
+    first, next_request = (json.loads(call.request.content) for call in route.calls)
+    assert first["max_tokens"] == next_request["max_tokens"] == 150
+    assert first["stream"] is next_request["stream"] is stream
+    assert next_request["messages"] == [
+        *first["messages"],
+        {"role": "assistant", "content": [{"type": "text", "text": "成都"}]},
+    ]
+
+
 @pytest.mark.parametrize("protocol", [OPENAI_CHAT_COMPLETIONS, OPENAI_RESPONSES, ANTHROPIC_MESSAGES])
 @pytest.mark.parametrize("limited", [False, True], ids=["断流", "达到长度限制"])
 async def test_incomplete_stream_does_not_run_tool(app: App, respx_mock: MockRouter, protocol: str, limited: bool):
     """即使工具参数已收到，断流和达到长度限制都不能执行工具。"""
-    from src.plugins.llm.model import open_model
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.model import open_model
+    from src.plugins.llm.providers.support import ProviderError
 
     arguments = '{"city":"成都"}'
     if protocol == OPENAI_CHAT_COMPLETIONS:
@@ -299,7 +418,7 @@ async def test_incomplete_stream_does_not_run_tool(app: App, respx_mock: MockRou
 @pytest.mark.parametrize("arguments", ["oops", "[]"])
 async def test_responses_invalid_tool_args_are_rejected_by_agent(app: App, respx_mock: MockRouter, arguments: str):
     """Agent 拒绝非 JSON 参数及非对象参数，并请模型改正。"""
-    from src.plugins.llm.model import open_model
+    from src.plugins.llm.providers.model import open_model
 
     route = respx_mock.post("https://api.example.com/responses").mock(
         side_effect=[

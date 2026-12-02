@@ -5,8 +5,16 @@ from __future__ import annotations
 import base64
 from typing import TYPE_CHECKING, Any
 
-from .config import IMAGE_GENERATION_PROVIDERS, ModelCapability, ProviderName
-from .drawing_options import (
+from ..config import IMAGE_GENERATION_PROVIDERS, ModelCapability, ProviderName
+from ..providers.support import USER_AGENT, ImageResponseError, ProviderError, http_error_message
+from ..schemas import image_from_bytes
+from .openai_limits import (
+    is_official_endpoint,
+    supports_official_gif,
+    supports_official_image_edits,
+    uses_official_image_api,
+)
+from .options import (
     ANIMATION_FIELDS,
     FRAME_COUNT_ERROR,
     GeneratedImages,
@@ -15,14 +23,6 @@ from .drawing_options import (
     configured_image_defaults,
     declared_options_error,
 )
-from .model_support import USER_AGENT, ImageResponseError, ProviderError, http_error_message
-from .openai_image_limits import (
-    is_official_endpoint,
-    supports_official_gif,
-    supports_official_image_edits,
-    uses_official_image_api,
-)
-from .schemas import image_from_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     import httpx2
     from pydantic_ai.messages import BinaryImage, ModelMessage
 
-    from .config import ModelConfig
+    from ..config import ModelConfig
 
 __all__ = [
     "GeneratedImages",
@@ -91,7 +91,7 @@ def get_image_capabilities(model: ModelConfig) -> ImageCapabilities:
     if model.provider not in IMAGE_GENERATION_PROVIDERS or ModelCapability.IMAGE_GENERATION not in model.capabilities:
         return _NO_IMAGE_CAPABILITIES
     if model.provider == ProviderName.OPENAI_RESPONSES:
-        from .responses_model import responses_image_capabilities
+        from .responses import responses_image_capabilities
 
         return responses_image_capabilities(model)
     return ImagesClient(model).image_capabilities()
@@ -102,7 +102,7 @@ def image_options_error(model: ModelConfig, options: ImageRequestOptions) -> str
     if error := _image_model_error(model):
         return error
     if model.provider == ProviderName.OPENAI_RESPONSES:
-        from .responses_model import responses_image_options_error
+        from .responses import responses_image_options_error
 
         return responses_image_options_error(model, options)
     return ImagesClient(model).image_options_error(options)
@@ -121,7 +121,7 @@ async def generate_images(
     if error := _image_model_error(model):
         raise ProviderError(f"生图模型 {model.name} {error}")
     if model.provider == ProviderName.OPENAI_RESPONSES:
-        from .responses_model import generate_responses_images
+        from .responses import generate_responses_images
 
         return await generate_responses_images(
             model, prompt, options=options, session_affinity=session_affinity, images=images, history=history

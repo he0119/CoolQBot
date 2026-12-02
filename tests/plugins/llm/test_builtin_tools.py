@@ -127,7 +127,7 @@ def test_business_and_web_tools_are_discovered(app: App):
 
 
 def test_duplicate_plugin_tool_names_report_both_sources(app: App, mocker: MockerFixture):
-    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.providers.support import ProviderError
     from src.plugins.llm.tools import collect_tools
 
     def same_name() -> str:
@@ -219,7 +219,7 @@ async def test_web_search_tool_hides_backend_error(
     app: App, mocker: MockerFixture, ask_with_function_model, error_type: type[Exception]
 ):
     """网页搜索失败时，模型收到统一的错误提示，日志只记录错误类型。"""
-    logger_warning = mocker.patch("src.plugins.llm.handler.logger.warning")
+    logger_warning = mocker.patch("src.plugins.llm.chat.handler.logger.warning")
     client_text = mocker.patch.object(DDGS, "text", autospec=True, side_effect=error_type("upstream details"))
 
     result = await _run_builtin_tool(ask_with_function_model, "web_search", {"query": "测试搜索"})

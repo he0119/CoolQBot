@@ -12,11 +12,12 @@
 
 聊天和「这是什么」使用 Pydantic AI Agent 请求模型、执行工具，并在会话中保留原生消息。框架执行每轮请求的硬上限，检查工具名和参数，并统计成功执行的工具调用。
 机器人负责群组权限、按提问回滚、发送图片和在请求达到上限时生成收尾答案。[Pydantic AI Agent 文档](https://pydantic.dev/docs/ai/core-concepts/agent/)
+对话中的 OpenAI Responses 后台任务和 Anthropic 暂停响应由框架继续处理。收尾请求会保留可用正文和图片，并忽略模型发出的意外工具调用。缺少可用回答时，机器人会节选已经取得的工具结果，最长 1200 个字符。
 
 独立的 `openai_images` 模型使用 OpenAI 官方客户端生成静图和 GIF，也可上传参考图进行编辑。Responses 模型通过 Pydantic AI 调用内置绘图工具。
 
-当前版本仍兼容旧名称 `chat`、`responses` 和 `anthropic`，加载配置时会输出弃用警告；
-这些旧名称将在下个版本移除，请尽快改用表中的完整协议名。
+升级时请在模型配置中把 `chat` 改为 `openai_chat_completions`，把 `responses` 改为 `openai_responses`，
+把 `anthropic` 改为 `anthropic_messages`。
 
 ## 功能
 
@@ -163,6 +164,8 @@
 # 发送「结束」结束对话，「回滚」撤销上一轮
 ```
 
+等待下一轮时，实际匹配已注册命令的消息仍由该命令处理。后续一轮输入无法读取或请求失败时，机器人会提示并继续等待，之前的内容可以接着用。
+
 ### 图片与语音
 
 ```bash
@@ -190,9 +193,9 @@
 在普通聊天中（包括 `/chat -i`），`--model` 仍然选择聊天模型。未显式选模型时，优先使用 `/llm model set-image`
 为本群设置且满足本次要求的模型，否则按全局声明顺序从本群已启用的模型中选。回复会显示实际使用的配置名。
 
-直接绘图也会从描述里读取输出要求。比如「画一张 960 像素见方的动态贴纸」会请求 960×960 的多帧 GIF，
+直接绘图也会从描述里读取明确的输出要求。比如「画一张 960 像素见方的动态贴纸」会请求 960×960 的多帧 GIF，
 「输出 1536×1024 的 WebP 横幅」会请求指定的格式和尺寸。支持 GIF、PNG、JPEG 和 WebP，以及 `16:9`、
-`9:16`、`4:3` 等宽高比。只指定比例时按模型默认尺寸的短边换算，默认是 `auto` 或没设置时取 1024 像素。
+`9:16`、`4:3` 等宽高比。只指定比例时以模型默认尺寸的短边为目标，默认是 `auto` 或没设置时取 1024 像素。自动选出的尺寸须符合接口和管理员的尺寸限制。
 
 静态方图的「高清 / HD」目标是 2880×2880。描述同时有「高清」和宽高比时，以 2880 为短边目标。
 OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，插件会把换算结果对齐到 16 像素，并按接口尺寸上限调整高清图。
@@ -209,6 +212,7 @@ OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，插件会
 使用 OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，可以回复或附上静态 PNG、JPEG 或 WebP，
 再发送 `/draw 把背景改成蓝色` 来用参考图改图。每次改图时回复要改的图片即可。
 `/draw -c` 用于同一个 Responses 生图模型的多轮续画。机器人会把已生成的图片作为参考图发送。每轮可用文字调整尺寸、比例等要求，回滚可恢复上一轮的图片和规格。
+后续一轮绘图失败时，可以从上一次成功的图片继续修改。
 
 管理员配置见下文的[生图模型配置](#生图模型配置)。
 
@@ -229,6 +233,7 @@ OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，插件会
 图片处理取决于模型能力：解释模型在 `capabilities` 中声明 `vision` 时，图片直接随解释请求发送，只调用一次；否则优先使用 `/llm model set-zssm-vision` 显式指定的模型，未指定时按全局模型配置顺序自动选择本群首个已启用且声明了 `vision` 的模型，先生成图片描述再解释。`/llm model clear-zssm-vision` 会清除显式选择并恢复自动选择；没有符合条件的模型时会给出明确提示。
 
 超级管理员使用 `/llm model enable <模型名...>` 为本群增量启用一个或多个模型，使用 `/llm model disable <模型名...>` 增量禁用；两个命令都可增加 `--all` 操作全部模型，但不能同时指定具体模型。未设置过的群默认不启用任何模型。默认模型、临时 `--model`、额度查询以及 `zssm` 的解释和视觉模型都不能越过该列表。禁用正在使用的模型时，默认模型会切换到剩余列表第一项，解释和显式视觉模型设置会被清除，视觉模型随后从剩余列表中重新自动选择。
+模型从全局配置移除后，超级管理员仍可按原名称撤销该群的授权。
 
 模型需要查看网页或 PDF 正文时，可以调用 `read_message_links`。机器人按出现顺序选取并去重链接，最多选取 `LLM__ZSSM_MAX_RESOURCES` 条，默认为 2 条。工具每轮可下载一批链接，和 `web_fetch` 使用相同的公网地址检查和读取限制。
 
@@ -248,7 +253,7 @@ OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，插件会
 
 通过 `LLM__` 前缀在 `.env` 中配置。`models` 的第一项为默认模型，以下示例默认使用 `gpt-6.1-sol`。
 已有群组可先执行 `/llm model enable gpt`，再通过 `/llm model set gpt` 切换默认模型。
-快捷对话只过滤 `COMMAND_START` 中的非空前缀；如果命令配置了空前缀，未带前缀的命令无法与普通对话可靠区分。
+快捷对话会给已注册的命令与快捷命令让路，单独以 `/` 开头的路径等普通文字可以作为提问内容。
 
 ```env
 # 全局服务地址，未单独配置服务地址的模型都用它
@@ -365,12 +370,14 @@ LLM__TTS_MODEL=default
 | `prompt`       | 人设，留空时回退到 `LLM__PROMPT`                                               |
 | `proxy`        | 代理地址                                                                       |
 | `stream`       | 是否流式请求，留空时回退到 `LLM__STREAM`                                       |
-| `max_tokens`   | 最大输出 token 数，Claude 请求在未配置时使用 4096                              |
+| `max_tokens`   | 最大输出词元数，留空时按模型接口的默认规则确定                                  |
 | `temperature`  | 采样温度                                                                       |
 | `timeout`      | 非流式请求超时时间（秒）                                                       |
 | `extra_body`   | 附加到请求体的额外字段，用于传各服务商特有参数                                 |
 | `capabilities` | 模型能力列表，默认 `text`；可选 `text`、`vision`、`image_generation`（可生图） |
 | `quota`        | 该模型的额度查询配置，留空时不支持 `/quota`                                    |
+
+Anthropic 模型留空 `max_tokens` 时，框架会根据型号和推理预算选择输出上限。需要固定原有上限时，可显式设置 `4096`。
 
 ### OpenAI Responses
 
@@ -436,6 +443,7 @@ PNG、JPEG、WebP 和 GIF 会作为原图发送，只有图片时也会附带统
 ### 额度查询配置
 
 额度查询使用 `LLM__MODELS` 中每个模型的 `quota` 配置。
+填写错误的额度配置会在查询额度时提示。模型的对话和绘图功能可以正常使用。
 
 `quota.provider` 决定额度接口的请求和响应格式，目前支持：
 
@@ -446,10 +454,12 @@ DeepSeek 字段与鉴权方式以[官方余额接口文档](https://api-docs.dee
 | `deepseek` | `/user/balance` | 请求 DeepSeek 官方余额接口；默认复用模型 `api_key`             |
 | `aperture` | `/api/quotas`   | 请求 Tailscale Aperture 额度接口；可用 `bucket` 筛选单个额度桶 |
 
-未设置 `quota.api_url` 时，插件优先使用 `LLM__BASE_URL` 的域名根目录解析上表路径；例如
-`https://ai.example.com/v1` 会解析为 `https://ai.example.com/api/quotas`。全局地址为空时，再使用模型解析后的
-服务地址。额度接口位于其他域名或非标准路径时，可用完整的 `quota.api_url` 覆盖。两种 Provider 还可单独设置
-`api_key`、`proxy` 与 `timeout`。
+未设置 `quota.api_url` 时，DeepSeek 从该模型实际使用的服务地址解析 `/user/balance`。Aperture 优先从全局
+`LLM__BASE_URL` 解析 `/api/quotas`，全局地址为空时再使用模型服务地址。例如 `https://ai.example.com/v1` 会解析为
+`https://ai.example.com/api/quotas`。额度接口位于其他域名或非标准路径时，请配完整的 `quota.api_url`，并为该地址使用相应的
+`api_key`。额度请求还可以单独设置 `proxy` 和 `timeout`。
+
+直接使用 `/quota` 时，优先查询本群配置了额度的默认对话模型。如果没有适用的默认模型，本群只有一个已启用模型配置了额度时就查它，有多个时请指定模型名或使用 `--all`。
 
 使用 `/quota --all` 时，只查询本群已启用的模型。URL、鉴权、代理和超时均相同的额度请求会合并为一次，
 不同请求并发执行；共享同一额度视图（例如相同 Aperture `bucket`）的模型也会合并显示。单个接口查询失败不会
