@@ -1379,7 +1379,7 @@ async def test_chat_executes_only_authorized_tools(app: App, mocker, respx_mock:
     endpoint = "https://chat.example.com/v1"
     chat_model = ModelConfig(name="text", base_url=endpoint)
     mocker.patch.object(plugin_config, "models", [chat_model])
-    searched = mocker.patch("src.plugins.llm.tools.web._search_web_sync", return_value=[])
+    searched = mocker.patch("ddgs.ddgs.DDGS.text", return_value=[])
     image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"tool result")
     drew = mocker.patch(
         "src.plugins.llm.tools.image.ImageToolTurn.run",

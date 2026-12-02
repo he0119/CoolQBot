@@ -38,7 +38,8 @@ def collect_tools(*, enable_tools: bool, allow_image: bool) -> list[Tool[ToolCon
     if not enable_tools:
         return tools
 
-    from .web import web_fetch, web_search
+    from .search import web_search
+    from .web import web_fetch
 
     tools.extend([Tool(web_fetch, docstring_format="google"), Tool(web_search, docstring_format="google")])
     sources = {tool.name: "大模型插件" for tool in tools}

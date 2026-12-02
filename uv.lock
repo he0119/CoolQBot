@@ -762,7 +762,7 @@ dependencies = [
     { name = "nonebot2", extra = ["aiohttp", "fastapi", "httpx", "websockets"] },
     { name = "playwright" },
     { name = "pydantic" },
-    { name = "pydantic-ai-slim", extra = ["anthropic", "openai"] },
+    { name = "pydantic-ai-slim", extra = ["anthropic", "duckduckgo", "openai", "web-fetch"] },
     { name = "pymupdf" },
     { name = "uvicorn", extra = ["standard"] },
     { name = "uvicorn-worker" },
@@ -826,7 +826,7 @@ requires-dist = [
     { name = "nonebot2", extras = ["aiohttp", "fastapi", "httpx", "websockets"], specifier = ">=2.5.0" },
     { name = "playwright", specifier = "==1.64.1" },
     { name = "pydantic", specifier = ">=2.14.2" },
-    { name = "pydantic-ai-slim", extras = ["anthropic", "openai"], specifier = ">=2.77.0,<3" },
+    { name = "pydantic-ai-slim", extras = ["anthropic", "duckduckgo", "openai", "web-fetch"], specifier = ">=2.77.0,<3" },
     { name = "pymupdf", specifier = ">=1.28.2" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.54.0" },
     { name = "uvicorn-worker", specifier = ">=0.4.0" },
@@ -1903,6 +1903,18 @@ wheels = [
 [package.optional-dependencies]
 linkify = [
     { name = "linkify-it-py" },
+]
+
+[[package]]
+name = "markdownify"
+version = "1.2.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "beautifulsoup4" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/98/29/5e46d8d7aa6c66c73809c0018a435b3271d01fa0f54f8215d634a6a92051/markdownify-1.2.4.tar.gz", hash = "sha256:3837f5eb4caa627473451f9ebb91e00d0f12120fc64d64246bea23934244bd01", size = 19301, upload-time = "2026-11-18T18:17:09.378Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/df/37/9905803c2df99e10c69df1b0ecaad16a559d51cec20e2929006975d1bedc/markdownify-1.2.4-py3-none-any.whl", hash = "sha256:e0375484fdd2bb007e86779fe34c59673d0011b14f8299953aaf0bf092269220", size = 15852, upload-time = "2026-11-18T18:17:08.216Z" },
 ]
 
 [[package]]
@@ -3461,9 +3473,15 @@ wheels = [
 anthropic = [
     { name = "anthropic" },
 ]
+duckduckgo = [
+    { name = "ddgs" },
+]
 openai = [
     { name = "openai" },
     { name = "tiktoken" },
+]
+web-fetch = [
+    { name = "markdownify" },
 ]
 
 [[package]]

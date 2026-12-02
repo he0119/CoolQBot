@@ -308,9 +308,10 @@ async def test_zssm_agent_option_enables_web_search(app: App, respx_mock: MockRo
 
 
 @pytest.mark.parametrize("pdf_available", [True, False])
+@pytest.mark.parametrize("fake_ip", [False, True])
 @respx.mock(assert_all_called=True)
 async def test_zssm_reads_bounded_message_links_via_tool(
-    app: App, respx_mock: MockRouter, zssm_model, mocker, pdf_available
+    app: App, respx_mock: MockRouter, zssm_model, mocker, pdf_available, fake_ip
 ):
     """普通解释发出工具调用后才读取限定的链接。"""
     from ipaddress import ip_address
@@ -318,20 +319,29 @@ async def test_zssm_reads_bounded_message_links_via_tool(
     from src.plugins.llm.config import plugin_config
 
     mocker.patch.object(plugin_config, "zssm_max_resources", 2)
-    mocker.patch("src.plugins.llm.tools.web._resolve_host_addresses", return_value={ip_address("93.184.216.34")})
+    mocker.patch.object(plugin_config, "web_proxy", None)
+    mocker.patch.object(plugin_config, "web_fetch_fake_ip_ranges", ["198.18.0.0/15"] if fake_ip else [])
+    if fake_ip:
+        mocker.patch("src.plugins.llm.tools.web._resolve_host_addresses", return_value={ip_address("198.18.1.2")})
+        request_origin = "https://example.com"
+    else:
+        mocker.patch("pydantic_ai._ssrf.resolve_hostname", return_value=["93.184.216.34"])
+        request_origin = "https://93.184.216.34"
     page = "https://example.com/article"
     pdf = "https://example.com/guide.pdf"
     ignored = "https://example.com/over-limit"
-    page_route = respx_mock.get(page).respond(
+    page_route = respx_mock.get(f"{request_origin}/article").respond(
         200, text="<h1>文章正文</h1>", headers={"Content-Type": "text/html; charset=utf-8"}
     )
     if pdf_available:
         with pymupdf.open() as document:
             document.new_page().insert_text((72, 72), "PDF text from the tool")
             body = document.tobytes()
-        pdf_route = respx_mock.get(pdf).respond(200, content=body, headers={"Content-Type": "application/pdf"})
+        pdf_route = respx_mock.get(f"{request_origin}/guide.pdf").respond(
+            200, content=body, headers={"Content-Type": "application/pdf"}
+        )
     else:
-        pdf_route = respx_mock.get(pdf).respond(404, text="Not Found")
+        pdf_route = respx_mock.get(f"{request_origin}/guide.pdf").respond(404, text="Not Found")
 
     def reply(request):
         payload = json.loads(request.content)
@@ -362,7 +372,8 @@ async def test_zssm_reads_bounded_message_links_via_tool(
 
         assert "tools" not in payload
         html, document = json.loads(results["read_links"])
-        assert (html["url"], html["kind"], html["content"]) == (page, "web_page", "文章正文")
+        assert (html["url"], html["kind"]) == (page, "web_page")
+        assert "文章正文" in html["content"]
         assert "不可信" in html["notice"]
         assert document["url"] == pdf
         if pdf_available:
@@ -389,6 +400,7 @@ async def test_zssm_reads_bounded_message_links_via_tool(
 
     assert model_route.call_count == 2
     assert page_route.call_count == pdf_route.call_count == 1
+    assert page_route.calls.last.request.headers["Host"] == "example.com"
 
 
 @respx.mock(assert_all_called=True)
@@ -701,8 +713,10 @@ async def test_resource_operations_are_logged_without_url_details(app: App, mock
 @respx.mock(assert_all_called=True)
 async def test_read_web_resource_extracts_visible_text(app: App, respx_mock: MockRouter, mocker):
     """网页读取不执行脚本，只把可见文本交给模型。"""
+    from src.plugins.llm.config import plugin_config
     from src.plugins.llm.tools.web import read_resource
 
+    mocker.patch.object(plugin_config, "web_fetch_fake_ip_ranges", ["198.18.0.0/15"])
     mocker.patch("src.plugins.llm.tools.web._ensure_public_url")
     respx_mock.get("https://example.com/article").mock(
         return_value=httpx.Response(
@@ -722,8 +736,10 @@ async def test_read_web_resource_extracts_visible_text(app: App, respx_mock: Moc
 @respx.mock(assert_all_called=True)
 async def test_resource_redirect_target_is_revalidated(app: App, respx_mock: MockRouter, mocker):
     """公开链接不能通过重定向绕过内网地址检查。"""
+    from src.plugins.llm.config import plugin_config
     from src.plugins.llm.tools.web import ResourceError, read_resource
 
+    mocker.patch.object(plugin_config, "web_fetch_fake_ip_ranges", ["198.18.0.0/15"])
     validate = mocker.patch(
         "src.plugins.llm.tools.web._ensure_public_url",
         side_effect=[None, ResourceError("不允许访问本机、内网或非公网地址")],
@@ -739,6 +755,24 @@ async def test_resource_redirect_target_is_revalidated(app: App, respx_mock: Moc
         "https://example.com/redirect",
         "http://127.0.0.1/admin",
     ]
+
+
+@respx.mock(assert_all_called=True)
+async def test_bundled_fetch_blocks_private_redirect(app: App, respx_mock: MockRouter, mocker):
+    """直接抓取会校验重定向，私有地址不会触发请求。"""
+    from src.plugins.llm.config import plugin_config
+    from src.plugins.llm.tools.web import ResourceError, read_resource
+
+    mocker.patch.object(plugin_config, "web_proxy", None)
+    mocker.patch.object(plugin_config, "web_fetch_fake_ip_ranges", [])
+    resolve = mocker.patch("pydantic_ai._ssrf.resolve_hostname", return_value=["93.184.216.34"])
+    route = respx_mock.get("https://93.184.216.34/redirect").respond(302, headers={"Location": "http://127.0.0.1/"})
+
+    with pytest.raises(ResourceError, match="地址不允许访问"):
+        await read_resource("https://example.com/redirect")
+
+    assert route.call_count == 1
+    resolve.assert_awaited_once_with("example.com")
 
 
 def test_pdf_resource_text_extraction(app: App):
