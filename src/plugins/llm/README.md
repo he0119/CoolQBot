@@ -375,7 +375,7 @@ LLM__TTS_MODEL=default
 | `prompt`       | 人设，留空时回退到 `LLM__PROMPT`                                               |
 | `proxy`        | 代理地址                                                                       |
 | `stream`       | 是否流式请求，留空时回退到 `LLM__STREAM`                                       |
-| `max_tokens`   | 最大输出 token 数，Claude 请求在未配置时使用 4096                            |
+| `max_tokens`   | 最大输出 token 数，Claude 请求在未配置时使用 4096                              |
 | `temperature`  | 采样温度                                                                       |
 | `timeout`      | 非流式请求超时时间（秒）                                                       |
 | `extra_body`   | 附加到请求体的额外字段，用于传各服务商特有参数                                 |
