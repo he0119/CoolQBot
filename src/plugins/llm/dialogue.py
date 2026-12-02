@@ -39,7 +39,6 @@ from .draw import draw_cmd as draw_cmd
 from .model_support import ProviderError
 from .reply import ReplySender, send_reaction
 from .rules import MENTION_RULE, NON_PRIVATE_RULE
-from .tools.image import ImageToolOptions
 
 if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryImage
@@ -178,6 +177,8 @@ async def _create_dialogue(
 
     image_tool = None
     if allow_image:
+        from .tools.image import ImageToolOptions
+
         try:
             image_tool = ImageToolOptions(image_options.name, image_options.requirements())
         except ProviderError as error:

@@ -1,5 +1,7 @@
 """查价"""
 
+from typing import TYPE_CHECKING
+
 import httpx
 from nonebot.plugin import PluginMetadata, inherit_supported_adapters
 from nonebot_plugin_alconna import Alconna, Args, CommandMeta, MultiVar, on_alconna
@@ -8,7 +10,17 @@ from nonebot_plugin_alconna.builtins.extensions.telegram import TelegramSlashExt
 from nonebot_plugin_datastore import get_plugin_data
 from nonebot_plugin_user import UserSession
 
-from .data_source import get_item_price
+from .data_source import get_item_price, query_ff14_item_price
+
+if TYPE_CHECKING:
+    from pydantic_ai import Tool
+
+
+def llm_tools() -> "list[Tool[None]]":
+    from pydantic_ai import Tool
+
+    return [Tool(query_ff14_item_price, docstring_format="google", require_parameter_descriptions=True)]
+
 
 __plugin_meta__ = PluginMetadata(
     name="查价",
@@ -22,6 +34,7 @@ __plugin_meta__ = PluginMetadata(
 查询当前设置的默认值
 /查价 默认值""",
     supported_adapters=inherit_supported_adapters("nonebot_plugin_alconna", "nonebot_plugin_user"),
+    extra={"llm_tools": llm_tools},
 )
 
 plugin_data = get_plugin_data()

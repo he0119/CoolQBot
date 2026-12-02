@@ -4,9 +4,11 @@ from typing import Annotated
 
 from nonebug import App
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.toolsets import FunctionToolset
+from pytest_mock import MockerFixture
 
 
 def _latest_tool_returns(messages: list[ModelMessage]) -> dict[str, ToolReturnPart]:
@@ -15,33 +17,29 @@ def _latest_tool_returns(messages: list[ModelMessage]) -> dict[str, ToolReturnPa
     return {part.tool_call_id: part for part in request.parts if isinstance(part, ToolReturnPart)}
 
 
-async def test_agent_dispatches_only_authorized_registry_tools(app: App, mocker):
-    from src.plugins.llm.tools import ToolContext, ToolRegistry
+def _retry_errors(part: ToolReturnPart) -> list[tuple[str, list[str | int]]]:
+    assert part.outcome == "retried"
+    assert isinstance(part.content, list)
+    return [(error["type"], error["loc"]) for error in part.content]
 
-    logger_info = mocker.patch("src.plugins.llm.tools.logger.info")
-    registry = ToolRegistry()
+
+async def test_tool_context_comes_from_the_session(app: App, mocker: MockerFixture, ask_with_function_model):
+    from src.plugins.llm.tools import ToolContext
+
+    logger_info = mocker.patch("src.plugins.llm.handler.logger.info")
     received = []
-    context = ToolContext(session_id="trusted-session")
 
     class Scores(BaseModel):
         values: list[Annotated[int, Field(gt=0)]]
 
-    @registry.register("total", "计算分数总和", needs_context=True)
-    def total(scores: Scores, detailed: bool = True, *, context: ToolContext) -> int:
+    def total(ctx: RunContext[ToolContext], scores: Scores, detailed: bool = True) -> int:
         """计算分数总和。
 
-        参数:
+        Args:
             scores: 正整数分数
         """
-        received.append((scores, detailed, context))
+        received.append((scores, detailed, ctx.deps))
         return sum(scores.values)
-
-    unauthorized = mocker.Mock()
-
-    @registry.register("forbidden", "未授权工具")
-    def forbidden() -> str:
-        unauthorized()
-        return "未授权"
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         assert [tool.name for tool in info.function_tools] == ["total"]
@@ -49,6 +47,7 @@ async def test_agent_dispatches_only_authorized_registry_tools(app: App, mocker)
             schema = info.function_tools[0].parameters_json_schema
             assert schema["required"] == ["scores"]
             assert list(schema["properties"]) == ["scores", "detailed"]
+            assert schema["additionalProperties"] is False
             scores = schema["properties"]["scores"]
             assert scores["description"] == "正整数分数"
             definition = scores["$ref"].rsplit("/", 1)[-1]
@@ -61,36 +60,33 @@ async def test_agent_dispatches_only_authorized_registry_tools(app: App, mocker)
                     ToolCallPart("total", {"scores": {"values": ["0"]}}, tool_call_id="invalid"),
                     ToolCallPart(
                         "total",
-                        '{"scores": {"values": ["2", 3]}, "detailed": "否", "context": {"session_id": "forged"}}',
+                        '{"scores": {"values": ["2", 3]}, "detailed": "false"}',
                         tool_call_id="allowed",
                     ),
-                    ToolCallPart("forbidden", {}, tool_call_id="disallowed"),
+                    ToolCallPart(
+                        "total",
+                        {"scores": {"values": [2, 3]}, "ctx": {"session_id": "forged"}},
+                        tool_call_id="forged",
+                    ),
                 ]
             )
         returns = _latest_tool_returns(messages)
-        assert returns["invalid"].model_response_str().startswith("错误：工具 total 执行失败：")
-        assert returns["allowed"].content == "5"
-        assert returns["disallowed"].outcome == "retried"
+        assert _retry_errors(returns["invalid"]) == [("greater_than", ["scores", "values", 0])]
+        assert _retry_errors(returns["forged"]) == [("extra_forbidden", ["ctx"])]
+        assert returns["allowed"].content == 5
         return ModelResponse(parts=[TextPart("回答")])
 
-    agent = Agent(FunctionModel(model), deps_type=ToolContext, toolsets=[registry.toolset({"total", "unknown"})])
-    result = await agent.run("请计算分数", deps=context)
+    completion = await ask_with_function_model(model, tools=[Tool(total)], session_id="trusted-session")
 
-    assert result.output == "回答"
-    assert received == [(Scores(values=[2, 3]), False, context)]
-    unauthorized.assert_not_called()
+    assert completion.content == "回答"
+    assert received == [(Scores(values=[2, 3]), False, ToolContext(session_id="trusted-session"))]
     log_text = " ".join(map(str, logger_info.call_args_list))
     assert "scores、detailed" in log_text
     for private_value in ("trusted-session", "forged"):
         assert private_value not in log_text
 
 
-async def test_agent_toolset_resolves_postponed_annotations(app: App):
-    from src.plugins.llm.tools import ToolContext, ToolRegistry
-
-    registry = ToolRegistry()
-
-    @registry.register("add", "计算两数之和")
+async def test_agent_toolset_resolves_postponed_annotations(app: App, ask_with_function_model):
     def add(a: "int", b: "int", enabled: "bool" = True) -> str:
         """计算两数之和。
 
@@ -112,20 +108,17 @@ async def test_agent_toolset_resolves_postponed_annotations(app: App):
         assert _latest_tool_returns(messages)["sum"].content == "3"
         return ModelResponse(parts=[TextPart("计算完毕")])
 
-    agent = Agent(FunctionModel(model), deps_type=ToolContext, toolsets=[registry.toolset({"add"})])
-    await agent.run("求和", deps=ToolContext())
+    assert (await ask_with_function_model(model, tools=[Tool(add)])).content == "计算完毕"
 
 
-async def test_agent_toolset_returns_chinese_errors_without_repeating_side_effects(app: App):
-    from src.plugins.llm.tools import ToolContext, ToolRegistry
-
-    registry = ToolRegistry()
+async def test_agent_retries_invalid_arguments_without_running_the_tool(app: App, ask_with_function_model):
     received = []
 
-    @registry.register("check", "检查分数")
     async def check(score: Annotated[int, Field(gt=0)]) -> str:
         received.append(score)
-        raise ValueError("暂时无法检查")
+        if score == 2:
+            raise ValueError("private-service-details")
+        return "有效分数"
 
     def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -139,25 +132,23 @@ async def test_agent_toolset_returns_chinese_errors_without_repeating_side_effec
                 ]
             )
         returns = _latest_tool_returns(messages)
-        assert returns["missing"].content == "错误：缺少必填参数 score"
-        assert returns["invalid"].model_response_str().startswith("错误：工具 check 执行失败：")
-        assert returns["exception"].content == "错误：工具 check 执行失败：暂时无法检查"
-        assert returns["invalid-shape"].outcome == "retried"
-        assert returns["unknown"].outcome == "retried"
-        return ModelResponse(parts=[TextPart("无法检查")])
+        if "fixed" in returns:
+            assert returns["fixed"].content == "有效分数"
+            return ModelResponse(parts=[TextPart("检查完毕")])
+        assert _retry_errors(returns["missing"]) == [("missing", ["score"])]
+        assert _retry_errors(returns["invalid"]) == [("greater_than", ["score"])]
+        assert _retry_errors(returns["invalid-shape"]) == [("dict_type", [])]
+        assert returns["exception"].content == "错误：工具 check 执行失败"
+        assert "当前模式未启用工具 unknown" in returns["unknown"].model_response_str()
+        return ModelResponse(parts=[ToolCallPart("check", {"score": 3}, tool_call_id="fixed")])
 
-    agent = Agent(FunctionModel(model), deps_type=ToolContext, toolsets=[registry.toolset({"check"})])
-    assert (await agent.run("检查分数", deps=ToolContext())).output == "无法检查"
-    assert received == [2]
+    assert (await ask_with_function_model(model, tools=[Tool(check)])).content == "检查完毕"
+    assert received == [2, 3]
 
 
-async def test_agent_toolset_logs_metadata_without_values(app: App, mocker):
-    from src.plugins.llm.tools import ToolContext, ToolRegistry
+async def test_agent_toolset_logs_metadata_without_values(app: App, mocker: MockerFixture, ask_with_function_model):
+    logger_info = mocker.patch("src.plugins.llm.handler.logger.info")
 
-    logger_info = mocker.patch("src.plugins.llm.tools.logger.info")
-    registry = ToolRegistry()
-
-    @registry.register("lookup", "查询数据")
     def lookup(query: str, api_key: str) -> str:
         return "private-result"
 
@@ -171,8 +162,7 @@ async def test_agent_toolset_logs_metadata_without_values(app: App, mocker):
         assert _latest_tool_returns(messages)["query"].content == "private-result"
         return ModelResponse(parts=[TextPart("查询完毕")])
 
-    agent = Agent(FunctionModel(model), deps_type=ToolContext, toolsets=[registry.toolset({"lookup"})])
-    await agent.run("查询数据", deps=ToolContext())
+    await ask_with_function_model(model, tools=[Tool(lookup)])
 
     log_text = " ".join(map(str, logger_info.call_args_list))
     for value in ("lookup", "query", "api_key"):
@@ -182,23 +172,23 @@ async def test_agent_toolset_logs_metadata_without_values(app: App, mocker):
 
 
 async def test_agent_toolset_requires_draw_context(app: App):
-    from src.plugins.llm.tools import ToolContext, registry
-    from src.plugins.llm.tools.image import IMAGE_TOOL_NAME
+    from src.plugins.llm.tools import IMAGE_TOOL_NAME, ToolContext, collect_tools
 
     def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
             return ModelResponse(parts=[ToolCallPart(IMAGE_TOOL_NAME, {"prompt": "猫"}, tool_call_id="draw")])
-        assert _latest_tool_returns(messages)["draw"].content == f"错误：工具 {IMAGE_TOOL_NAME} 缺少运行上下文"
+        assert _latest_tool_returns(messages)["draw"].content == "错误：本轮未启用生图工具"
         return ModelResponse(parts=[TextPart("无法生成图片")])
 
-    agent = Agent(FunctionModel(model), deps_type=ToolContext, toolsets=[registry.toolset({IMAGE_TOOL_NAME})])
-    await agent.run("画一只猫")
+    toolset = FunctionToolset(collect_tools(enable_tools=False, allow_image=True))
+    agent = Agent(FunctionModel(model), deps_type=ToolContext)
+    await agent.run("画一只猫", toolsets=[toolset])
 
 
-async def test_agent_toolset_keeps_generated_image_in_metadata(app: App, mocker):
+async def test_agent_toolset_keeps_generated_image_in_metadata(app: App, mocker: MockerFixture):
     from src.plugins.llm.schemas import ImageResult, image_from_bytes
-    from src.plugins.llm.tools import ToolContext, ToolResult, registry
-    from src.plugins.llm.tools.image import IMAGE_TOOL_NAME, ImageToolContext, ImageToolOptions, ImageToolTurn
+    from src.plugins.llm.tools import IMAGE_TOOL_NAME, ToolContext, collect_tools
+    from src.plugins.llm.tools.image import ImageToolContext, ImageToolOptions, ImageToolTurn
 
     image = image_from_bytes(b"\xff\xd8\xffimage")
     assert image.media_type == "image/jpeg"
@@ -226,15 +216,14 @@ async def test_agent_toolset_keeps_generated_image_in_metadata(app: App, mocker)
         }
         return ModelResponse(parts=[TextPart("画好了")])
 
-    agent = Agent(FunctionModel(model), deps_type=ToolContext, toolsets=[registry.toolset({IMAGE_TOOL_NAME})])
-    result = await agent.run("请画一只猫", deps=ImageToolContext(session_id="session", image_turn=turn))
+    toolset = FunctionToolset(collect_tools(enable_tools=False, allow_image=True))
+    agent = Agent(FunctionModel(model), deps_type=ToolContext)
+    result = await agent.run(
+        "请画一只猫", deps=ImageToolContext(session_id="session", image_turn=turn), toolsets=[toolset]
+    )
 
-    metadata = [
-        part.metadata
-        for part in _latest_tool_returns(result.new_messages()[:-1]).values()
-        if isinstance(part.metadata, ToolResult) and part.metadata.images
-    ]
-    assert [item.images for item in metadata] == [image_result.images]
+    metadata = [part.metadata for part in _latest_tool_returns(result.new_messages()[:-1]).values() if part.metadata]
+    assert metadata == [image_result]
     assert result.output == "画好了"
     assert turn.result is image_result
     select_image_task.assert_awaited_once()

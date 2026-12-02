@@ -131,6 +131,20 @@ async def test_dps_missing_token(app: App):
         ctx.should_finished(fflogs_cmd)
 
 
+async def test_fflogs_tool_handles_removed_token(mocker: MockerFixture):
+    from src.plugins.ff14.plugins.ff14_fflogs import __plugin_meta__, fflogs, plugin_config
+
+    get_tools = __plugin_meta__.extra["llm_tools"]
+    mocker.patch.object(plugin_config, "fflogs_token", "test")
+    (tool,) = get_tools()
+    mocker.patch.object(plugin_config, "fflogs_token", None)
+    character_dps = mocker.patch.object(fflogs, "character_dps")
+
+    assert get_tools() == []
+    assert await tool.function("e1s", "测试角色", "静语庄园") == "FFLogs API Token 未配置，无法查询角色排名。"
+    character_dps.assert_not_awaited()
+
+
 async def test_dps_cache(app: App, mocker: MockerFixture):
     """测试 FFLOGS，设置缓存的情况"""
     from src.plugins.ff14.plugins.ff14_fflogs import fflogs_cmd, plugin_config

@@ -475,14 +475,15 @@ DeepSeek 字段与鉴权方式以[官方余额接口文档](https://api-docs.dee
 | `query_ff14_fashion_report`      | 查询本周时尚品鉴满分攻略                      |
 | `query_fflogs_character_ranking` | 查询国服角色的 FFLogs 副本排名                |
 
-普通 `/chat`、@ 对话和 `zssm` 不会发送任何工具定义；带 `-a|--agent` 的调用会发送全部已注册工具，`/agent` 是 `/chat -a` 的快捷写法。
+普通 `/chat`、@ 对话和 `zssm` 不会发送工具定义。带 `-a|--agent` 的调用会按轮收集已加载插件提供的查询工具，`/agent` 是 `/chat -a` 的快捷写法。
 `web_search` 使用 `ddgs` 搜索并限制单次结果数；
 模型需要详细内容时，可继续调用 `web_fetch` 读取搜索结果。
 `web_fetch` 只接受 HTTP(S) URL，会校验每次重定向并拒绝本机、内网和其他非公网地址，同时限制下载大小、
 PDF 页数和提取字符数。两项工具返回的内容都带有“不可信外部数据”标记，来源 URL 会一并交给模型。
 
-三个最终幻想 XIV 工具随 `/chat -a`（或快捷写法 `/agent`）提供：物价查询默认使用猫小胖大区，也可以显式指定国服服务器或大区；
-时尚品鉴返回当前攻略及来源链接；FFLogs 角色排名需要配置 `FFLOGS_TOKEN`，并显式提供副本、角色名和服务器名。
+物价查询默认使用猫小胖大区，也可以显式指定国服服务器或大区。
+时尚品鉴返回当前攻略及来源链接。配置 `FFLOGS_TOKEN` 后才会提供角色排名工具，调用时需要副本、角色名和服务器名。
+节假日工具返回查询日期、距离周末的天数、下一次放假和调休的日期。
 
 旧版 `LLM__ZSSM_MAX_RESOURCE_BYTES`、`LLM__ZSSM_MAX_RESOURCE_CHARS`、`LLM__ZSSM_MAX_PDF_PAGES`、
 `LLM__ZSSM_RESOURCE_TIMEOUT`、`LLM__ZSSM_RESOURCE_PROXY` 与 `LLM__ZSSM_RESOURCE_FAKE_IP_RANGES`
@@ -490,17 +491,13 @@ PDF 页数和提取字符数。两项工具返回的内容都带有“不可信�
 
 ## 注册工具
 
-在自己的模块中向注册表登记工具，模型即可按需调用。导入注册表前先用 `require` 声明依赖大模型插件，
-保证它先于本插件加载（带子插件的插件在父插件的 `__init__.py` 里声明即可）：
+在插件的 `PluginMetadata.extra` 中设置 `llm_tools`。启用工具的对话会调用该函数，函数返回原生 `Tool` 列表。
+子插件在自己的元数据中声明工具，工具名称在同一轮中必须唯一。
 
 ```python
-from nonebot import require
-
-require("src.plugins.llm")
-from src.plugins.llm.tools import registry
+from nonebot.plugin import PluginMetadata
 
 
-@registry.register("query_example", "查询示例数据")
 async def query_example(name: str) -> str:
     """查询示例数据
 
@@ -508,6 +505,21 @@ async def query_example(name: str) -> str:
         name: 查询名称
     """
     return f"{name} 的查询结果"
+
+
+def llm_tools():
+    from pydantic_ai import Tool
+
+    return [Tool(query_example, docstring_format="google")]
+
+
+__plugin_meta__ = PluginMetadata(
+    name="示例插件",
+    description="查询示例数据",
+    usage="/agent 查询示例数据",
+    extra={"llm_tools": llm_tools},
+)
 ```
 
-参数 schema 由函数签名与 docstring 的 `Args` 小节自动生成，无默认值的参数为必填。
+框架从 Python 类型标注和文档字符串的 `Args` 小节生成参数定义并校验调用。
+需要会话信息的工具可声明首个参数 `ctx: RunContext[ToolContext]`，由机器人注入 `ctx.deps.session_id`。

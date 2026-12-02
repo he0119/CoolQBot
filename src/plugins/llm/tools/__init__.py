@@ -1,269 +1,62 @@
-"""大模型工具调用
+"""为当前提问收集原生工具，并传入机器人的会话信息。"""
 
-通过 `@registry.register(name, description)` 装饰器注册工具，运行时根据模型
-请求的参数自动转换并执行，执行结果作为下一轮对话的上下文交回模型。
+from __future__ import annotations
 
-业务插件按需向注册表登记工具。当前内置天气与节假日查询，也可以继续在自己的模块中注册：
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-```python
-from src.plugins.llm.tools import registry
+from nonebot import get_loaded_plugins
 
-@registry.register("get_weather", "查询指定城市的天气")
-async def get_weather(city: str) -> str:
-    \"\"\"查询天气
-
-    Args:
-        city: 城市名称
-    \"\"\"
-    return "晴，25 度"
-```
-"""
-
-import inspect
-import json
-import re
-from collections.abc import Callable, Collection
-from copy import deepcopy
-from dataclasses import dataclass, field, replace
-from functools import cached_property, wraps
-from time import perf_counter
-from typing import TYPE_CHECKING, Annotated, Any, get_type_hints
-
-from nonebot.log import logger
-from pydantic import BeforeValidator, Field
+from ..model_support import ProviderError
 
 if TYPE_CHECKING:
     from pydantic_ai import Tool
-    from pydantic_ai.messages import BinaryImage
-    from pydantic_ai.toolsets import AbstractToolset
+
+
+IMAGE_TOOL_NAME = "generate_image"
 
 
 @dataclass(frozen=True)
 class ToolContext:
-    """工具执行时的会话上下文，不暴露给模型。"""
+    """由机器人提供的会话信息。"""
 
     session_id: str = ""
-    """群组会话 ID"""
 
 
-@dataclass
-class ToolResult:
-    """工具执行结果：交回模型的文本，以及直接发送给用户的图片。"""
+def collect_tools(*, enable_tools: bool, allow_image: bool) -> list[Tool[ToolContext]]:
+    """只在当前提问允许工具时读取插件声明。"""
+    if not enable_tools and not allow_image:
+        return []
 
-    text: str
-    """交回模型的文本结果"""
-    images: list["BinaryImage"] = field(default_factory=list)
-    """生成后直接发送给用户的图片"""
+    from pydantic_ai import Tool
 
+    tools: list[Tool[ToolContext]] = []
+    if allow_image:
+        from .image import generate_image
 
-@dataclass(frozen=True)
-class _RegisteredTool:
-    function: Callable[..., Any]
-    name: str
-    description: str
-    needs_context: bool
+        tools.append(Tool(generate_image, name=IMAGE_TOOL_NAME, docstring_format="google"))
+    if not enable_tools:
+        return tools
 
-    @cached_property
-    def tool(self) -> "Tool[None]":
-        from pydantic_ai import Tool
+    from .web import web_fetch, web_search
 
-        return Tool(
-            _parameter_signature(self.function, self.needs_context),
-            name=self.name,
-            description=self.description,
-            takes_ctx=False,
-        )
-
-
-class ToolRegistry:
-    """工具注册表"""
-
-    def __init__(self) -> None:
-        self._registry: dict[str, _RegisteredTool] = {}
-
-    def register(
-        self,
-        name: str,
-        description: str,
-        *,
-        needs_context: bool = False,
-    ) -> Callable[[Callable], Callable]:
-        """注册工具
-
-        Pydantic AI 按函数签名生成参数定义和校验器，无默认值的参数为必填。
-        """
-
-        def decorator(func: Callable) -> Callable:
-            self._registry[name] = _RegisteredTool(func, name, description, needs_context)
-            return func
-
-        return decorator
-
-    def names(self) -> list[str]:
-        """已注册的全部工具名"""
-        return list(self._registry)
-
-    def toolset(self, names: Collection[str]) -> "AbstractToolset[ToolContext]":
-        """为本轮对话提供授权的工具，由 Agent 调用并注入运行上下文。"""
-        from pydantic_ai import FunctionToolset, RunContext, Tool, ToolReturn
-        from pydantic_ai.tools import ToolDefinition
-
-        def as_tool(info: _RegisteredTool) -> Tool[ToolContext]:
-            definition = info.tool.tool_def
-            parameters = _model_parameters(definition.parameters_json_schema)
-
-            def prepare(_ctx: RunContext[ToolContext], tool: ToolDefinition) -> ToolDefinition:
-                return replace(tool, parameters_json_schema=parameters)
-
-            # 框架检查参数是否为对象。字段交给 Pydantic 校验，出错时返回中文结果。
-            async def run(ctx: RunContext[ToolContext], /, **arguments: Any) -> str | ToolReturn[str]:
-                result = await self._execute(info, arguments, ctx.deps)
-                if isinstance(result, ToolResult):
-                    return ToolReturn(result.text, metadata=result)
-                return result
-
-            return Tool(run, name=definition.name, description=definition.description, prepare=prepare)
-
-        return FunctionToolset([as_tool(info) for name, info in self._registry.items() if name in names])
-
-    @staticmethod
-    async def _execute(
-        info: _RegisteredTool, model_arguments: dict[str, Any], context: ToolContext | None
-    ) -> str | ToolResult:
-        started_at = perf_counter()
-        definition = info.tool.tool_def
-        name = definition.name
-        schema = definition.parameters_json_schema
-        # 继续忽略模型发来的未知字段。运行上下文也不在这个参数列表里。
-        arguments = {key: model_arguments[key] for key in schema.get("properties", {}) if key in model_arguments}
-        logger.info(
-            "LLM 工具开始执行（工具={}，参数={}）",
-            name,
-            "、".join(arguments) or "无",
-        )
-        try:
-            missing = [key for key in schema.get("required", []) if key not in arguments]
-            if missing:
-                logger.warning(
-                    "LLM 工具缺少必填参数（工具={}，缺少={}，耗时={:.3f}s）",
-                    name,
-                    "、".join(missing),
-                    perf_counter() - started_at,
-                )
-                return f"错误：缺少必填参数 {'、'.join(missing)}"
-
-            arguments = info.tool.function_schema.validator.validate_python(arguments)
-            if info.needs_context:
-                if context is None:
-                    return f"错误：工具 {name} 缺少运行上下文"
-                arguments["context"] = context
-
-            result = info.function(**arguments)
-            if inspect.isawaitable(result):
-                result = await result
-        except Exception as e:
-            logger.warning(
-                "LLM 工具执行失败（工具={}，错误类型={}，耗时={:.3f}s）",
-                name,
-                type(e).__name__,
-                perf_counter() - started_at,
-            )
-            return f"错误：工具 {name} 执行失败：{e}"
-
-        output = (
-            result.text
-            if isinstance(result, ToolResult)
-            else (result if isinstance(result, str) else json.dumps(result, ensure_ascii=False))
-        )
-        logger.info(
-            "LLM 工具执行完成（工具={}，结果字符={}，图片={}，耗时={:.3f}s）",
-            name,
-            len(output),
-            len(result.images) if isinstance(result, ToolResult) else 0,
-            perf_counter() - started_at,
-        )
-        return result if isinstance(result, ToolResult) else output
-
-
-def _parameter_signature(func: Callable[..., Any], needs_context: bool) -> Callable[..., Any]:
-    """提供给 Pydantic AI 的函数签名只含模型可以填写的参数。"""
-    signature = inspect.signature(func)
-    try:
-        annotations = get_type_hints(func, include_extras=True)
-    except (NameError, TypeError):
-        annotations = {}
-    docs = _parse_param_docs(func.__doc__ or "")
-    parameters = []
-    hints = {}
-    for param in signature.parameters.values():
-        if needs_context and param.name == "context":
+    tools.extend([Tool(web_fetch, docstring_format="google"), Tool(web_search, docstring_format="google")])
+    sources = {tool.name: "大模型插件" for tool in tools}
+    sources[IMAGE_TOOL_NAME] = "大模型插件"
+    for plugin in sorted(get_loaded_plugins(), key=lambda plugin: plugin.id_):
+        if plugin.metadata is None or "llm_tools" not in plugin.metadata.extra:
             continue
-        annotation = annotations.get(param.name, param.annotation)
-        if annotation is inspect.Parameter.empty or isinstance(annotation, str):
-            annotation = str
-        if annotation is bool:
-            annotation = Annotated[bool, BeforeValidator(_parse_chinese_bool)]
-        # 保留中文参数说明，并让单个对象参数也保留自己的参数名。
-        metadata = Field(description=docs[param.name]) if param.name in docs else Field()
-        annotation = Annotated[annotation, metadata]  # pyright: ignore[reportInvalidTypeForm]
-        parameters.append(param.replace(kind=inspect.Parameter.KEYWORD_ONLY, annotation=annotation))
-        hints[param.name] = annotation
-
-    @wraps(func)
-    def wrapper(**kwargs: Any) -> Any:
-        return func(**kwargs)
-
-    wrapper.__annotations__ = hints
-    public_signature = signature.replace(parameters=parameters, return_annotation=inspect.Signature.empty)
-    setattr(wrapper, "__signature__", public_signature)
-    return wrapper
-
-
-def _parse_chinese_bool(value: Any) -> Any:
-    if isinstance(value, str):
-        return {"是": True, "否": False}.get(value, value)
-    return value
-
-
-def _model_parameters(schema: dict[str, Any]) -> dict[str, Any]:
-    """保留原来发给模型的参数格式，包括可以省略的参数。"""
-    schema = deepcopy(schema)
-    schema.pop("additionalProperties", None)
-    schema.setdefault("required", [])
-    for prop in schema["properties"].values():
-        prop.pop("default", None)
-        prop.setdefault("description", "")
-        if prop.get("anyOf") == [{"type": "string"}, {"type": "null"}]:
-            del prop["anyOf"]
-            prop["type"] = "string"
-    return schema
-
-
-def _parse_param_docs(docstring: str) -> dict[str, str]:
-    """从 docstring 的 Args 小节中提取参数说明"""
-    param_docs: dict[str, str] = {}
-    in_args = False
-
-    for line in docstring.splitlines():
-        stripped = line.strip()
-        if stripped.lower() in ("args:", "参数:"):
-            in_args = True
-            continue
-        if not in_args:
-            continue
-        if not stripped:
-            continue
-        if match := re.match(r"^(\w+)\s*(?:\([^)]*\))?\s*:\s*(.*)$", stripped):
-            param_docs[match.group(1)] = match.group(2).strip()
-        else:
-            in_args = False
-
-    return param_docs
-
-
-registry = ToolRegistry()
-"""全局工具注册表"""
-
-# 内置工具在注册表创建后导入，避免模块初始化时的循环依赖。
-from . import image as image
-from . import web as web
+        factory = plugin.metadata.extra["llm_tools"]
+        if not callable(factory):
+            raise ProviderError(f"插件 {plugin.id_} 的 llm_tools 必须是可调用的函数")
+        plugin_tools = factory()
+        if not isinstance(plugin_tools, list):
+            raise ProviderError(f"插件 {plugin.id_} 的 llm_tools 必须返回工具列表")
+        for tool in plugin_tools:
+            if not isinstance(tool, Tool):
+                raise ProviderError(f"插件 {plugin.id_} 提供了无效的工具")
+            if previous := sources.get(tool.name):
+                raise ProviderError(f"工具 {tool.name} 重复注册（{previous}、{plugin.id_}）")
+            tools.append(tool)
+            sources[tool.name] = plugin.id_
+    return tools

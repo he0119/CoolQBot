@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
 
 def test_plugin_startup_defers_model_packages():
-    """命令注册不导入模型包，首次选模型只加载对应的实现。"""
+    """业务插件独立加载，只有首次选用模型才导入对应服务的客户端。"""
     script = dedent(
         """
         import asyncio
@@ -58,6 +58,16 @@ def test_plugin_startup_defers_model_packages():
 
         nonebot.init(driver="~fastapi")
         nonebot.get_driver().register_adapter(Adapter)
+        for name in ("weather", "morning", "ff14"):
+            assert nonebot.load_plugin("src.plugins." + name)
+        assert {
+            "src.plugins.morning.plugins.morning_greeting",
+            "src.plugins.ff14.plugins.ff14_price",
+            "src.plugins.ff14.plugins.ff14_nuannuan",
+            "src.plugins.ff14.plugins.ff14_fflogs",
+        } <= sys.modules.keys()
+        assert {"src.plugins.llm", "pydantic_ai", "openai", "anthropic"}.isdisjoint(sys.modules)
+
         assert nonebot.load_plugin("src.plugins.llm")
         assert {"pydantic_ai", "openai", "anthropic"}.isdisjoint(sys.modules)
 

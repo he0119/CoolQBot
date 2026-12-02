@@ -3,6 +3,7 @@ from datetime import date
 from pathlib import Path
 
 import httpx
+import pytest
 import respx
 from nonebot import get_adapter
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message
@@ -145,6 +146,77 @@ async def test_morning_today(app: App, mocker: MockerFixture):
         EXPR_MORNING,
         message="今天就是元旦，好好玩吧！",
     )
+
+
+@pytest.mark.parametrize(
+    ("today", "days_until_weekend", "next_holiday", "next_makeup_workday", "message"),
+    [
+        (
+            date(2022, 9, 25),
+            0,
+            {"name": "国庆节", "date": "2022-10-01"},
+            {"name": "国庆节", "date": "2022-09-25", "after_holiday": False},
+            "今天是国庆节前调休，马上就是国庆节了，还有6天，加油！",
+        ),
+        (
+            date(2022, 10, 3),
+            5,
+            {"name": "国庆节", "date": "2022-10-03"},
+            {"name": "国庆节", "date": "2022-10-08", "after_holiday": True},
+            "今天就是国庆节，好好玩吧！",
+        ),
+        (
+            date(2022, 10, 8),
+            0,
+            {"name": "元旦", "date": "2022-12-31"},
+            {"name": "国庆节", "date": "2022-10-08", "after_holiday": True},
+            "国庆节才刚刚过完。今天是国庆节后调休，老老实实上班吧。",
+        ),
+        (date(2023, 1, 8), 0, None, None, "今天是星期日，放松一下吧！"),
+    ],
+)
+@respx.mock
+async def test_holiday_tool_and_greeting_from_cache(
+    tmp_path: Path,
+    mocker: MockerFixture,
+    today: date,
+    days_until_weekend: int,
+    next_holiday: dict[str, str] | None,
+    next_makeup_workday: dict[str, str | bool] | None,
+    message: str,
+):
+    from src.plugins.morning.plugins.morning_greeting import __plugin_meta__, data_source
+    from src.utils.remote_data import RemoteJsonData
+
+    cache_file = tmp_path / "holidays.json"
+    cache_file.write_text(
+        json.dumps(
+            {
+                "2022": {
+                    "2022-10-01": {
+                        "name": "国庆节",
+                        "duration": 7,
+                        "workdays": ["2022-10-09", "2022-09-25", "2022-10-08"],
+                    }
+                },
+                "2023": {"2022-12-31": {"name": "元旦", "duration": 3, "workdays": []}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    holidays = RemoteJsonData(data_source.HOLIDAYS_DATA.url, lambda: cache_file, data_source.process_data)
+    mocker.patch.object(data_source, "HOLIDAYS_DATA", holidays)
+    mocker.patch.object(data_source, "date").today.return_value = today
+
+    (tool,) = __plugin_meta__.extra["llm_tools"]()
+    assert tool.name == "query_holiday_status"
+    assert await tool.function() == {
+        "date": today.isoformat(),
+        "days_until_weekend": days_until_weekend,
+        "next_holiday": next_holiday,
+        "next_makeup_workday": next_makeup_workday,
+    }
+    assert await data_source.get_holiday_message() == message
 
 
 async def test_morning_update_failure(app: App, mocker: MockerFixture):

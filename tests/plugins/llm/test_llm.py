@@ -13,6 +13,7 @@ import respx
 from nonebot import get_adapter
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message
 from nonebug import App
+from pydantic_ai import Tool
 from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11, fake_private_message_event_v11
@@ -47,17 +48,17 @@ def mock_models(mocker):
 
 @pytest.fixture
 def weather_tool(mocker):
-    """只注册一个本地工具，记录实际执行的次数。"""
-    from src.plugins.llm.tools import ToolRegistry
-
-    registry = ToolRegistry()
+    """只提供一个本地工具，记录实际执行的次数。"""
     queried = mocker.AsyncMock(return_value="晴")
 
-    @registry.register("get_weather", "查询天气")
     async def get_weather() -> str:
         return await queried()
 
-    mocker.patch("src.plugins.llm.handler.registry", registry)
+    tool = Tool(get_weather, description="查询天气")
+    mocker.patch(
+        "src.plugins.llm.handler.collect_tools",
+        side_effect=lambda *, enable_tools, allow_image: [tool] if enable_tools else [],
+    )
     return queried
 
 
@@ -382,9 +383,13 @@ async def test_chat_agent_option_and_shortcut_enable_all_tools(
     app: App,
     respx_mock: MockRouter,
     mock_models,
+    mocker,
     message: str,
 ):
     """-a 及其 /agent 快捷入口都发送包括网页搜索在内的全部工具。"""
+    from src.plugins.ff14.plugins.ff14_fflogs.api import plugin_config
+
+    mocker.patch.object(plugin_config, "fflogs_token", "test-token")
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
         return_value=_chat_wire_reply(content="你好呀"),
     )
@@ -406,10 +411,13 @@ async def test_chat_agent_option_and_shortcut_enable_all_tools(
     tool_names = {tool["function"]["name"] for tool in payload["tools"]}
     assert {"web_search", "web_fetch"} <= tool_names
     assert {
+        "query_weather",
+        "query_holiday_status",
         "query_ff14_item_price",
         "query_ff14_fashion_report",
         "query_fflogs_character_ranking",
     } <= tool_names
+    assert "generate_image" not in tool_names
 
 
 @pytest.mark.parametrize(
@@ -850,15 +858,15 @@ async def test_create_handler_prefers_markdown_unless_render_is_explicit(app: Ap
     dialogue = await _create_dialogue(user)
     assert dialogue.sender.send_markdown is True
     assert dialogue.sender.send_md_pic is False
-    assert dialogue.handler.tool_names == frozenset()
+    assert not dialogue.handler.enable_tools
 
     rendered = await _create_dialogue(user, render=True)
     assert rendered.sender.send_markdown is False
     assert rendered.sender.send_md_pic is True
 
     agent = await _create_dialogue(user, enable_tools=True)
-    assert agent.handler.tool_names
-    assert "generate_image" not in agent.handler.tool_names
+    assert agent.handler.enable_tools
+    assert agent.handler.image_tool is None
 
 
 async def test_llm_mention_requires_to_me_message(app: App, mock_models):
@@ -1105,12 +1113,7 @@ async def test_llm_with_thinking(app: App, respx_mock: MockRouter, mock_models, 
 @respx.mock(assert_all_called=True)
 async def test_llm_with_tool(app: App, respx_mock: MockRouter, mock_models, mocker):
     """模型请求工具调用时自动执行并把结果交回模型"""
-    from src.plugins.llm.tools import ToolRegistry
 
-    registry = ToolRegistry()
-    mocker.patch("src.plugins.llm.handler.registry", registry)
-
-    @registry.register("get_weather", "查询天气")
     async def get_weather(city: str) -> str:
         """查询天气
 
@@ -1118,6 +1121,8 @@ async def test_llm_with_tool(app: App, respx_mock: MockRouter, mock_models, mock
             city: 城市名
         """
         return "晴，25 度"
+
+    mocker.patch("src.plugins.llm.handler.collect_tools", return_value=[Tool(get_weather)])
 
     # 第一轮返回工具调用，第二轮返回最终答复
     respx_mock.post("https://api.example.com/chat/completions").mock(
@@ -1340,14 +1345,20 @@ def _chat_wire_reply(
     *,
     content: str | None = None,
     tools: tuple[str, ...] = (),
+    tool_arguments: dict[str, dict[str, str]] | None = None,
     call_id_prefix: str = "call",
     model: str = "test-model",
     usage: dict[str, int] | None = None,
 ) -> httpx.Response:
     fields = {}
     if tools:
+        tool_arguments = tool_arguments or {}
         fields["tool_calls"] = [
-            {"id": f"{call_id_prefix}_{index}", "type": "function", "function": {"name": name, "arguments": "{}"}}
+            {
+                "id": f"{call_id_prefix}_{index}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(tool_arguments.get(name, {}), ensure_ascii=False)},
+            }
             for index, name in enumerate(tools)
         ]
     return httpx.Response(
@@ -1362,29 +1373,24 @@ def _chat_wire_reply(
 async def test_chat_executes_only_authorized_tools(app: App, mocker, respx_mock: MockRouter, image_only: bool):
     from src.plugins.llm.config import ModelConfig, plugin_config
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.tools import ToolRegistry
+    from src.plugins.llm.schemas import ImageResult, image_from_bytes
     from src.plugins.llm.tools.image import ImageToolOptions
 
     endpoint = "https://chat.example.com/v1"
     chat_model = ModelConfig(name="text", base_url=endpoint)
     mocker.patch.object(plugin_config, "models", [chat_model])
-    registry = ToolRegistry()
-    executed: list[str] = []
-
-    @registry.register("business_probe", "Business probe")
-    async def business_probe() -> str:
-        executed.append("business_probe")
-        return "business executed"
-
-    @registry.register("generate_image", "Image probe")
-    async def image_probe() -> str:
-        executed.append("generate_image")
-        return "image executed"
-
-    mocker.patch("src.plugins.llm.handler.registry", registry)
+    searched = mocker.patch("src.plugins.llm.tools.web._search_web_sync", return_value=[])
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"tool result")
+    drew = mocker.patch(
+        "src.plugins.llm.tools.image.ImageToolTurn.run",
+        return_value=ImageResult("本地画图", [image], None, 0.5),
+    )
     route = respx_mock.post(f"{endpoint}/chat/completions").mock(
         side_effect=[
-            _chat_wire_reply(tools=("business_probe", "generate_image")),
+            _chat_wire_reply(
+                tools=("web_search", "generate_image"),
+                tool_arguments={"web_search": {"query": "测试"}, "generate_image": {"prompt": "猫"}},
+            ),
             _chat_wire_reply(content="完成"),
         ]
     )
@@ -1394,15 +1400,24 @@ async def test_chat_executes_only_authorized_tools(app: App, mocker, respx_mock:
         image_tool=ImageToolOptions() if image_only else None,
     ).ask("试用本次启用的工具")
 
-    expected = "generate_image" if image_only else "business_probe"
     assert completion.content == "完成"
-    assert executed == [expected]
-    assert [s["function"]["name"] for s in json.loads(route.calls[0].request.content)["tools"]] == [expected]
+    advertised = {tool["function"]["name"] for tool in json.loads(route.calls[0].request.content)["tools"]}
     outputs = [m for m in json.loads(route.calls[1].request.content)["messages"] if m["role"] == "tool"]
     assert [m["tool_call_id"] for m in outputs] == ["call_0", "call_1"]
-    allowed, denied = (outputs[1], outputs[0]) if image_only else (outputs[0], outputs[1])
-    assert "executed" in allowed["content"]
-    assert "当前模式未启用工具" in denied["content"]
+    search_output, image_output = outputs
+    if image_only:
+        assert advertised == {"generate_image"}
+        drew.assert_awaited_once_with("猫", use_reference=False)
+        searched.assert_not_called()
+        assert "生成了 1 张图片" in image_output["content"]
+        assert "当前模式未启用工具 web_search" in search_output["content"]
+    else:
+        assert "web_search" in advertised
+        assert "generate_image" not in advertised
+        searched.assert_called_once()
+        drew.assert_not_awaited()
+        assert json.loads(search_output["content"])["query"] == "测试"
+        assert "当前模式未启用工具 generate_image" in image_output["content"]
 
 
 async def test_budget_guidance_does_not_change_rollback_history(
@@ -2334,12 +2349,11 @@ async def test_try_send_markdown_falls_back_after_send_error(app: App, mocker):
     assert await try_send_markdown("**加粗**") is False
 
 
-async def test_chat_with_empty_registry_sends_no_tools(app: App, mock_models, mocker, respx_mock: MockRouter):
-    """开启工具增强但没有注册工具时，仍可直接回答。"""
+async def test_chat_with_no_discovered_tools_sends_no_tools(app: App, mock_models, mocker, respx_mock: MockRouter):
+    """开启工具增强但没有找到工具时，仍可直接回答。"""
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.tools import ToolRegistry
 
-    mocker.patch("src.plugins.llm.handler.registry", ToolRegistry())
+    mocker.patch("src.plugins.llm.handler.collect_tools", return_value=[])
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
         return_value=_chat_wire_reply(content="你好呀"),
     )
@@ -2349,6 +2363,40 @@ async def test_chat_with_empty_registry_sends_no_tools(app: App, mock_models, mo
     payload = json.loads(route.calls[0].request.content)
     assert "tools" not in payload
     assert "tool_choice" not in payload
+
+
+async def test_chat_refreshes_plugin_tools_between_turns(app: App, mock_models, mocker, respx_mock: MockRouter):
+    """同一会话能在下一轮发现并调用刚通过插件公开的工具。"""
+    from nonebot import get_plugin_by_module_name
+
+    from src.plugins.llm.handler import LLMHandler
+
+    def new_weather_tool() -> str:
+        return "新的天气结果"
+
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        side_effect=[
+            _chat_wire_reply(content="初次回答"),
+            _chat_wire_reply(tools=("new_weather_tool",)),
+            _chat_wire_reply(content="使用了新工具"),
+        ]
+    )
+    handler = LLMHandler("test-model")
+    assert (await handler.ask("初次提问")).content == "初次回答"
+
+    weather = get_plugin_by_module_name("src.plugins.weather")
+    assert weather is not None
+    assert weather.metadata is not None
+    mocker.patch.dict(weather.metadata.extra, {"llm_tools": lambda: [Tool(new_weather_tool)]})
+    assert (await handler.ask("再次查询天气")).content == "使用了新工具"
+
+    first, second, after_tool = [json.loads(call.request.content) for call in route.calls]
+    first_names = {tool["function"]["name"] for tool in first["tools"]}
+    second_names = {tool["function"]["name"] for tool in second["tools"]}
+    assert "query_weather" in first_names
+    assert "new_weather_tool" not in first_names
+    assert second_names == (first_names - {"query_weather"}) | {"new_weather_tool"}
+    assert after_tool["messages"][-1] == {"role": "tool", "tool_call_id": "call_0", "content": "新的天气结果"}
 
 
 async def test_send_image_only_sends_statistics(app: App, mock_models, mocker):
@@ -2406,19 +2454,20 @@ async def test_generate_image_tool_errors(app: App, mocker):
     session_id = "QQClient_10000"
     await set_available_model_names(session_id, [text.name, painter.name])
 
-    result = await generate_image("一只猫", context=ToolContext())
-    assert "本轮未启用生图工具" in result.text
+    result = await generate_image(mocker.Mock(deps=ToolContext()), "一只猫")
+    assert result == "错误：本轮未启用生图工具"
 
     def tool_context(model_name: str) -> ImageToolContext:
         turn = ImageToolTurn(session_id, "test-turn", ImageToolOptions(model_name))
         return ImageToolContext(session_id=session_id, image_turn=turn)
 
-    result = await generate_image("一只猫", context=tool_context(text.name))
-    assert "未声明 image_generation 能力" in result.text
+    result = await generate_image(mocker.Mock(deps=tool_context(text.name)), "一只猫")
+    assert isinstance(result, str)
+    assert "未声明 image_generation 能力" in result
 
     mocker.patch("src.plugins.llm.image_service.generate_images", side_effect=ProviderError("boom"))
-    result = await generate_image("一只猫", context=tool_context(painter.name))
-    assert "生成图片失败：boom" in result.text
+    result = await generate_image(mocker.Mock(deps=tool_context(painter.name)), "一只猫")
+    assert result == "错误：生成图片失败：boom"
 
 
 async def test_image_only_chat_delivers_tool_image_and_replays_text(
@@ -2426,25 +2475,16 @@ async def test_image_only_chat_delivers_tool_image_and_replays_text(
 ):
     """只开放生图工具，回复保留原图，之后的模型请求只重放工具结果文本。"""
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.schemas import image_from_bytes
-    from src.plugins.llm.tools import ToolRegistry, ToolResult
+    from src.plugins.llm.schemas import ImageResult, image_from_bytes
     from src.plugins.llm.tools.image import ImageToolOptions
 
     image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"tool result")
-    registry = ToolRegistry()
-
-    @registry.register("generate_image", "生成图片")
-    async def generate_image() -> ToolResult:
-        return ToolResult("生成了 1 张图片", [image])
-
-    @registry.register("get_weather", "查询天气")
-    async def get_weather() -> str:
-        return "晴"
-
-    mocker.patch("src.plugins.llm.handler.registry", registry)
+    image_result = ImageResult("本地画图", [image], None, 0.5)
+    image_task = mocker.Mock(run=mocker.AsyncMock(return_value=(image_result, None)))
+    mocker.patch("src.plugins.llm.tools.image.select_image_task", return_value=image_task)
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
         side_effect=[
-            _chat_wire_reply(tools=("generate_image",)),
+            _chat_wire_reply(tools=("generate_image",), tool_arguments={"generate_image": {"prompt": "一只猫"}}),
             _chat_wire_reply(content="画了一只猫。"),
             _chat_wire_reply(content="可以继续修改。"),
         ],
@@ -2454,13 +2494,19 @@ async def test_image_only_chat_delivers_tool_image_and_replays_text(
     completion = await handler.ask("画猫")
     assert completion.content == "画了一只猫。"
     assert completion.images == [image]
+    assert completion.image_result is image_result
     follow_up = await handler.ask("还可以修改吗？")
     assert follow_up.content == "可以继续修改。"
     assert follow_up.images == []
+    image_task.run.assert_awaited_once_with("一只猫", session_affinity=handler.session_affinity, images=None)
 
     first, summary, continuation = [json.loads(call.request.content) for call in route.calls]
     assert [tool["function"]["name"] for tool in first["tools"]] == ["generate_image"]
-    assert summary["messages"][-1] == {"role": "tool", "tool_call_id": "call_0", "content": "生成了 1 张图片"}
+    assert summary["messages"][-1] == {
+        "role": "tool",
+        "tool_call_id": "call_0",
+        "content": "使用生图模型 本地画图 生成了 1 张图片，将随回复发送给用户。",
+    }
     assert continuation["messages"][:-2] == summary["messages"]
     assert continuation["messages"][-2:] == [
         {"role": "assistant", "content": "画了一只猫。"},
@@ -2506,30 +2552,34 @@ async def test_llm_model_set_and_clear_image(app: App, mocker):
     assert await get_image_model_name("QQClient_10000") == "painter"
 
 
-async def test_image_tool_requires_explicit_option(app: App, mocker):
+async def test_image_tool_requires_explicit_option(app: App, mocker, respx_mock: MockRouter):
     """生图会产生费用：/chat -a 不再自动带上生图工具，只有 -i/--image 显式要求时才开放。"""
     from src.plugins.llm.config import ModelConfig, ProviderName, plugin_config
     from src.plugins.llm.data_source import set_available_model_names
     from src.plugins.llm.dialogue import _create_dialogue
 
-    chat_model = ModelConfig(name="test-model")
+    chat_model = ModelConfig(name="test-model", base_url="https://chat.example.com")
     painter = ModelConfig(name="painter", provider=ProviderName.OPENAI_IMAGES, base_url="https://images.example.com")
     mocker.patch.object(plugin_config, "models", [chat_model, painter])
     await set_available_model_names("QQClient_10000", ["test-model", "painter"])
     user: Any = mocker.Mock(session_id="QQClient_10000")
+    route = respx_mock.post("https://chat.example.com/chat/completions").mock(
+        return_value=_chat_wire_reply(content="你好"),
+    )
 
     agent = (await _create_dialogue(user, enable_tools=True)).handler
-    assert agent.image_tool is None
-    assert "web_search" in agent.tool_names
-    assert "generate_image" not in agent.tool_names
-
     image_only = (await _create_dialogue(user, allow_image=True)).handler
-    assert image_only.image_tool is not None
-    assert image_only.tool_names == {"generate_image"}
-
     agent_with_image = (await _create_dialogue(user, enable_tools=True, allow_image=True)).handler
-    assert agent_with_image.image_tool is not None
-    assert {"web_search", "generate_image"} <= agent_with_image.tool_names
+    for handler in (agent, image_only, agent_with_image):
+        await handler.ask("你好")
+
+    agent_tools, image_tools, combined_tools = [
+        {tool["function"]["name"] for tool in json.loads(call.request.content)["tools"]} for call in route.calls
+    ]
+    assert "web_search" in agent_tools
+    assert "generate_image" not in agent_tools
+    assert image_tools == {"generate_image"}
+    assert combined_tools == agent_tools | image_tools
 
 
 async def test_optional_image_model_is_only_required_when_tool_is_called(app: App, mock_models, mocker, respx_mock):

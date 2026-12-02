@@ -8,12 +8,12 @@ from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from time import perf_counter
-from typing import TYPE_CHECKING
+from time import monotonic, perf_counter
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from nonebot.log import logger
-from pydantic_ai import Agent
+from pydantic_ai import Agent, FunctionToolset
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import AgentRunError, UnexpectedModelBehavior
 from pydantic_ai.messages import (
@@ -30,17 +30,19 @@ from pydantic_ai.usage import RequestUsage, UsageLimits
 from .config import ModelCapability, plugin_config
 from .model import open_model, response_completion, user_prompt
 from .model_support import ProviderError
-from .schemas import Completion
-from .tools import ToolContext, ToolResult, registry
-from .tools.image import IMAGE_TOOL_NAME, ImageToolContext, ImageToolOptions, ImageToolTurn
+from .schemas import Completion, ImageResult
+from .tools import IMAGE_TOOL_NAME, ToolContext, collect_tools
+from .tools.image import ImageToolContext, ImageToolOptions, ImageToolTurn
+from .tools.web import ResourceError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from pydantic_ai import RunContext
-    from pydantic_ai.capabilities.abstract import WrapModelRequestHandler
+    from pydantic_ai.capabilities.abstract import ValidatedToolArgs, WrapModelRequestHandler, WrapToolExecuteHandler
     from pydantic_ai.messages import BinaryImage, ModelMessage
     from pydantic_ai.models import ModelRequestContext
+    from pydantic_ai.tools import ToolDefinition
 
 
 REQUEST_LIMIT_PROMPT = (
@@ -63,10 +65,6 @@ LAST_TOOL_REQUEST_PROMPT = (
 """在最后一次允许工具的请求末尾提示模型集中完成查询。"""
 
 RequestWaitNotifier = Callable[[int, int, int], Awaitable[None]]
-
-
-def _select_tool_names(*, enable_tools: bool, allow_image: bool) -> frozenset[str]:
-    return frozenset(name for name in registry.names() if (allow_image if name == IMAGE_TOOL_NAME else enable_tools))
 
 
 def _with_tool_denials(message: ModelMessage, allowed: frozenset[str]) -> ModelMessage:
@@ -156,6 +154,34 @@ class _TurnPolicy(AbstractCapability[ToolContext]):
                 self.empty_reply = (completion, [*ctx.messages[self.prefix_length :], response])
         return response
 
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[ToolContext],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        started_at = monotonic()
+        logger.info("LLM 工具开始执行（工具={}，参数={}）", call.tool_name, "、".join(args) or "无")
+        result = await handler(args)
+        logger.info("LLM 工具执行完成（工具={}，耗时={:.3f}s）", call.tool_name, monotonic() - started_at)
+        return result
+
+    async def on_tool_execute_error(
+        self,
+        ctx: RunContext[ToolContext],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        logger.warning("LLM 工具执行失败（工具={}，错误类型={}）", call.tool_name, type(error).__name__)
+        reason = f"：{error}" if isinstance(error, ResourceError) else ""
+        return f"错误：工具 {call.tool_name} 执行失败{reason}"
+
 
 class LLMHandler:
     """由 Agent 执行提问和工具，按提问记录原生消息供续聊与回滚。"""
@@ -171,13 +197,13 @@ class LLMHandler:
         session_id: str = "",
     ) -> None:
         self.model = plugin_config.resolve(model_name)
+        self.enable_tools = enable_tools
         self.image_tool = image_tool
         self.max_requests = plugin_config.max_requests
         self.notice_delay = plugin_config.request_notice_delay
         self.notice_interval = plugin_config.request_notice_interval
         self.session_affinity = session_affinity or uuid4().hex
         self.session_id = session_id
-        self.tool_names = _select_tool_names(enable_tools=enable_tools, allow_image=image_tool is not None)
         prompt = self.model.prompt if system_prompt is None else system_prompt
         self._prompts = [prompt] if prompt else []
         if enable_tools:
@@ -188,7 +214,6 @@ class LLMHandler:
         self._agent = Agent[ToolContext, str](
             deps_type=ToolContext,
             system_prompt=self._prompts,
-            toolsets=[registry.toolset(self.tool_names)] if self.tool_names else [],
             retries={"tools": self.max_requests, "output": 0},
             end_strategy="exhaustive",
         )
@@ -228,10 +253,12 @@ class LLMHandler:
             raise ValueError(f"模型 {self.model_name} 未配置 base_url，且未设置 LLM__BASE_URL")
         prompt = user_prompt(content, images)
         started_at = perf_counter()
-        turn = _TurnPolicy(self.tool_names, self.max_requests, len(self._history), self.log_id)
+        tools = collect_tools(enable_tools=self.enable_tools, allow_image=self.image_tool is not None)
+        allowed = frozenset(tool.name for tool in tools)
+        turn = _TurnPolicy(allowed, self.max_requests, len(self._history), self.log_id)
         tool_context = ToolContext(session_id=self.session_id)
         image_turn = None
-        if self.image_tool is not None and IMAGE_TOOL_NAME in self.tool_names:
+        if self.image_tool is not None and IMAGE_TOOL_NAME in allowed:
             image_turn = ImageToolTurn(self.session_id, self.session_affinity, self.image_tool, images)
             tool_context = ImageToolContext(session_id=self.session_id, image_turn=image_turn)
         logger.info(
@@ -241,11 +268,11 @@ class LLMHandler:
             len(self._history),
             len(content),
             len(images or ()),
-            len(self.tool_names),
+            len(tools),
         )
         notice_task = (
             asyncio.create_task(self._send_request_wait_notices(on_request_wait, turn))
-            if on_request_wait and self.tool_names
+            if on_request_wait and allowed
             else None
         )
         try:
@@ -255,6 +282,7 @@ class LLMHandler:
                         prompt,
                         model=model,
                         deps=tool_context,
+                        toolsets=[FunctionToolset(tools)] if tools else [],
                         message_history=self._history or None,
                         usage_limits=UsageLimits(request_limit=self.max_requests),
                         capabilities=[turn],
@@ -286,7 +314,7 @@ class LLMHandler:
                 with suppress(asyncio.CancelledError):
                     await notice_task
 
-        self._remember_turn(new_messages, turn.images)
+        self._remember_turn(new_messages, turn.images, allowed)
         completion.usage = turn.usage
         completion.images = turn.images
         completion.model = turn.model or self.model.model
@@ -308,14 +336,14 @@ class LLMHandler:
         )
         return completion
 
-    def _remember_turn(self, messages: list[ModelMessage], images: list[BinaryImage]) -> None:
+    def _remember_turn(self, messages: list[ModelMessage], images: list[BinaryImage], allowed: frozenset[str]) -> None:
         self._turn_starts.append(len(self._history))
         for message in messages:
             if isinstance(message, ModelRequest):
-                message = _with_tool_denials(message, self.tool_names)
+                message = _with_tool_denials(message, allowed)
                 parts = []
                 for part in message.parts:
-                    if isinstance(part, ToolReturnPart) and isinstance(part.metadata, ToolResult):
+                    if isinstance(part, ToolReturnPart) and isinstance(part.metadata, ImageResult):
                         images.extend(part.metadata.images)
                         part = replace(part, metadata=None)
                     parts.append(part)

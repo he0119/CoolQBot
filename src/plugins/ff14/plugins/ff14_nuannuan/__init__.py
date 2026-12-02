@@ -1,11 +1,23 @@
 """时尚品鉴"""
 
+from typing import TYPE_CHECKING
+
 from nonebot.plugin import PluginMetadata, inherit_supported_adapters
 from nonebot_plugin_alconna import Alconna, CommandMeta, on_alconna
 from nonebot_plugin_alconna.builtins.extensions.discord import DiscordSlashExtension
 from nonebot_plugin_alconna.builtins.extensions.telegram import TelegramSlashExtension
 
-from .data_source import get_latest_nuannuan
+from .data_source import get_latest_nuannuan, query_ff14_fashion_report
+
+if TYPE_CHECKING:
+    from pydantic_ai import Tool
+
+
+def llm_tools() -> "list[Tool[None]]":
+    from pydantic_ai import Tool
+
+    return [Tool(query_ff14_fashion_report)]
+
 
 __plugin_meta__ = PluginMetadata(
     name="时尚品鉴",
@@ -13,6 +25,7 @@ __plugin_meta__ = PluginMetadata(
     usage="""获取最新的满分攻略
 /时尚品鉴""",
     supported_adapters=inherit_supported_adapters("nonebot_plugin_alconna"),
+    extra={"llm_tools": llm_tools},
 )
 
 nuannuan_cmd = on_alconna(
