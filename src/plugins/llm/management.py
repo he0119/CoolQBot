@@ -1,6 +1,6 @@
-"""/llm 管理与查询命令
+"""/llm 管理命令
 
-模型启用与默认模型设置、TTS 设置，以及额度查询。
+模型启用与默认模型设置、TTS 设置。
 """
 
 from arclet.alconna import store_true
@@ -22,7 +22,6 @@ from .data_source import (
     disable_model_names,
     enable_model_names,
     get_available_model_names,
-    get_model_name,
     get_model_overview,
     get_tts_model,
     set_image_model_name,
@@ -31,7 +30,6 @@ from .data_source import (
     set_zssm_model_name,
     set_zssm_vision_model_name,
 )
-from .quota import QuotaError, get_quota, get_quotas
 from .rules import NON_PRIVATE_RULE
 from .tts import TTSError, get_tts_models
 
@@ -74,14 +72,8 @@ llm_cmd = on_alconna(
             Subcommand("set", Args["model#模型名称", str], help_text="设置群组默认 TTS 模型"),
             help_text="TTS 模型相关设置",
         ),
-        Subcommand(
-            "quota",
-            Args["model?#模型名称", str],
-            Option("-a|--all", default=False, action=store_true, help_text="查询本群全部模型额度"),
-            help_text="查询大模型剩余额度",
-        ),
         meta=CommandMeta(
-            description="管理大模型与 TTS 配置，并查询模型额度",
+            description="管理大模型与 TTS 配置",
             example="/llm model list",
         ),
     ),
@@ -93,9 +85,6 @@ llm_cmd = on_alconna(
         TelegramSlashExtension(),
     ],
 )
-
-llm_cmd.shortcut("quota", command="llm quota", prefix=True, fuzzy=True, humanized="quota [模型名|--all]")
-llm_cmd.shortcut("额度", command="llm quota", prefix=True, fuzzy=True, humanized="额度 [模型名|--all]")
 
 
 @llm_cmd.assign("model.list")
@@ -360,38 +349,3 @@ async def llm_tts_set_handle(
 
     await set_tts_model(user.session_id, model.result)
     await llm_cmd.finish(f"已设置群组默认 TTS 模型为：{model.result}", at_sender=True)
-
-
-@llm_cmd.assign("quota")
-async def llm_quota_handle(
-    user: UserSession,
-    model: Query[str] = Query("quota.model"),
-    query_all: Query[bool] = Query("quota.all.value", False),
-):
-    if not plugin_config.get_model_names():
-        await llm_cmd.finish("未配置任何模型，请先在 .env 中配置 LLM__MODELS")
-    names = await get_available_model_names(user.session_id)
-    if not names:
-        await llm_cmd.finish("本群未启用任何模型，请联系超级管理员配置", at_sender=True)
-
-    if query_all.result and model.available:
-        await llm_cmd.finish("不能同时指定模型和 --all", at_sender=True)
-    if query_all.result:
-        try:
-            result = await get_quotas([plugin_config.resolve(name) for name in names])
-        except (QuotaError, ValueError) as e:
-            await llm_cmd.finish(str(e), at_sender=True)
-        await llm_cmd.finish(result, at_sender=True)
-
-    try:
-        name = model.result if model.available else await get_model_name(user.session_id)
-    except ValueError as e:
-        await llm_cmd.finish(str(e), at_sender=True)
-    if name not in names:
-        await llm_cmd.finish(f"本群未启用的模型：{name}，可用：{'、'.join(names)}", at_sender=True)
-
-    try:
-        result = await get_quota(plugin_config.resolve(name))
-    except (QuotaError, ValueError) as e:
-        await llm_cmd.finish(str(e), at_sender=True)
-    await llm_cmd.finish(result, at_sender=True)

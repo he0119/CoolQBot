@@ -3,7 +3,6 @@
 支持 OpenAI Chat Completions / OpenAI Responses / Anthropic Messages 三种对话
 API 格式，以及 OpenAI Image API 生图模型，提供多轮对话、推理内容展示、原生 Markdown、
 Markdown 转图片与 TTS 语音回复。
-额度查询按模型选择独立 provider，目前支持 Aperture 与 DeepSeek。
 """
 
 from pathlib import Path

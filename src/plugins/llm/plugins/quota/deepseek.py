@@ -5,13 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from .base import BaseQuotaConfig, QuotaError, QuotaItem, QuotaProvider, QuotaResult
-
-
-class DeepSeekQuotaConfig(BaseQuotaConfig):
-    """DeepSeek 官方余额接口配置。"""
-
-    provider: Literal["deepseek"]
+from ...config import DeepSeekQuotaConfig
+from .base import QuotaError, QuotaItem, QuotaProvider, QuotaResult
 
 
 class DeepSeekBalance(BaseModel):

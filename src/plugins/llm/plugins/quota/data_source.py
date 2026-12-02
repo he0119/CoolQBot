@@ -5,24 +5,20 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from time import perf_counter
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING
 
 from nonebot.log import logger
-from pydantic import Field
 
-from .aperture import ApertureQuotaConfig, ApertureQuotaProvider
-from .base import BaseQuotaConfig, QuotaError, QuotaItem, QuotaProvider, QuotaResult
-from .deepseek import DeepSeekQuotaConfig, DeepSeekQuotaProvider
+from .aperture import ApertureQuotaProvider
+from .base import QuotaError
+from .deepseek import DeepSeekQuotaProvider
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
     from decimal import Decimal
 
-    from ..config import ModelConfig
-
-
-QuotaConfig = Annotated[ApertureQuotaConfig | DeepSeekQuotaConfig, Field(discriminator="provider")]
-"""单个模型的额度查询配置。"""
+    from ...config import ModelConfig
+    from .base import QuotaProvider, QuotaResult
 
 
 QUOTA_PROVIDERS: dict[str, type[QuotaProvider]] = {
@@ -203,21 +199,3 @@ async def get_quotas(models: list[ModelConfig]) -> str:
         perf_counter() - started_at,
     )
     return _format_batch_results(results)
-
-
-__all__ = [
-    "QUOTA_PROVIDERS",
-    "ApertureQuotaConfig",
-    "ApertureQuotaProvider",
-    "BaseQuotaConfig",
-    "DeepSeekQuotaConfig",
-    "DeepSeekQuotaProvider",
-    "QuotaConfig",
-    "QuotaError",
-    "QuotaItem",
-    "QuotaProvider",
-    "QuotaResult",
-    "format_quota",
-    "get_quota",
-    "get_quotas",
-]

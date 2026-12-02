@@ -39,7 +39,7 @@
 - QQ 平台可优先发送原生 Markdown，其他平台或发送失败时自动回退
 - Markdown 转图片
 - TTS 语音回复（GPT-SoVITS）
-- 按模型查询剩余额度，支持 Tailscale Aperture 与 DeepSeek 官方余额接口
+- 额度查询子插件随大模型插件加载，支持 Tailscale Aperture 与 DeepSeek 官方余额接口
 
 ## 请求标识
 
@@ -80,8 +80,8 @@
 | `/llm model disable --all`            | -                 | 禁用群组全部模型          | 超级管理员 |
 | `/llm tts list`                       | -                 | 查看可用 TTS 模型列表     | 所有人     |
 | `/llm tts set <模型名>`               | -                 | 设置群组默认 TTS 模型     | 群管理员   |
-| `/llm quota [模型名]`                 | `/quota`、`/额度` | 查询模型剩余额度          | 所有人     |
-| `/llm quota --all`                    | `/quota --all`    | 查询本群全部模型额度      | 所有人     |
+| `/quota [模型名]`                     | `/额度`           | 查询模型剩余额度          | 所有人     |
+| `/quota --all`                        | `/额度 --all`     | 查询本群全部模型额度      | 所有人     |
 | `@机器人 [选项] <内容>`               | -                 | 快捷发起纯对话            | 所有人     |
 | `@机器人 -a <内容>`                   | -                 | 快捷启用工具增强模式      | 所有人     |
 | `zssm [关注点]`                       | -                 | 解释输入或被回复内容      | 所有人     |
@@ -92,6 +92,8 @@
 对话、解释和绘图的选项应写在内容前，放在后面可能被当作正文。`/chat` 支持 `--model`、`-c`、`-r`、`-t`、
 `-a|--agent`、`-i|--image` 和 `-d|--draw`。`/agent` 相当于 `/chat -a`，`/draw` 相当于 `/chat -d`。
 @ 对话支持相同选项，`zssm` 可用 `--model`、`-r|--render` 和 `-a|--agent`。
+
+旧命令 `/llm quota` 仍可用，支持与 `/quota` 相同的参数。
 
 `/llm model list` 对所有人都只显示本群已启用的模型及其“默认对话”、`zssm`、`zssm 视觉`和“生图”用途标签，并分区列出对话与群组设置命令；超级管理员增加 `--all` 后才会看到全局全部模型及本群启用状态。增加 `--capabilities` 后，当前列表才会同时显示每个模型的能力（文本、视觉、绘图），两个参数可以组合使用。
 `/chat --shortcut` 注册的快捷命令与 `/chat` 同源：其后的选项按对话选项解析，目标模型仍受本群启用列表限制，详见「模型快捷命令」。快捷命令名注册在命令解析层，是进程级全局的，所有群共用同一批名字，群之间的差异只体现在可用模型上。
@@ -119,10 +121,9 @@
 /llm model set claude            # 之后本群默认使用 claude
 /llm model set-zssm deepseek     # 本群 zssm 固定使用 deepseek
 /llm model set-zssm-vision gpt   # 本群 zssm 需要时用 gpt 理解图片
-/llm quota                       # 查询本群当前模型的剩余额度
-/llm quota deepseek              # 查询指定模型的剩余额度
-/llm quota --all                 # 查询本群已启用的全部模型额度
-/quota deepseek                  # 使用快捷命令查询指定模型的剩余额度
+/quota                           # 查询本群当前模型的剩余额度
+/额度 deepseek                   # 查询指定模型的剩余额度
+/quota --all                     # 查询本群已启用的全部模型额度
 @机器人 --model claude 讲个笑话  # @ 对话也可临时指定模型
 @机器人 -a 查询成都今天的天气    # @ 对话按次启用全部工具
 ```
@@ -369,7 +370,7 @@ LLM__TTS_MODEL=default
 | `timeout`      | 非流式请求超时时间（秒）                                                       |
 | `extra_body`   | 附加到请求体的额外字段，用于传各服务商特有参数                                 |
 | `capabilities` | 模型能力列表，默认 `text`；可选 `text`、`vision`、`image_generation`（可生图） |
-| `quota`        | 该模型的额度查询配置，留空时不支持 `/llm quota`                                |
+| `quota`        | 该模型的额度查询配置，留空时不支持 `/quota`                                    |
 
 ### OpenAI Responses
 
@@ -434,6 +435,8 @@ PNG、JPEG、WebP 和 GIF 会作为原图发送，只有图片时也会附带统
 
 ### 额度查询配置
 
+额度查询使用 `LLM__MODELS` 中每个模型的 `quota` 配置。
+
 `quota.provider` 决定额度接口的请求和响应格式，目前支持：
 
 DeepSeek 字段与鉴权方式以[官方余额接口文档](https://api-docs.deepseek.com/zh-cn/api/get-user-balance)为准。
@@ -448,7 +451,7 @@ DeepSeek 字段与鉴权方式以[官方余额接口文档](https://api-docs.dee
 服务地址。额度接口位于其他域名或非标准路径时，可用完整的 `quota.api_url` 覆盖。两种 Provider 还可单独设置
 `api_key`、`proxy` 与 `timeout`。
 
-使用 `/llm quota --all` 时，只查询本群已启用的模型。URL、鉴权、代理和超时均相同的额度请求会合并为一次，
+使用 `/quota --all` 时，只查询本群已启用的模型。URL、鉴权、代理和超时均相同的额度请求会合并为一次，
 不同请求并发执行；共享同一额度视图（例如相同 Aperture `bucket`）的模型也会合并显示。单个接口查询失败不会
 中断其他模型的结果。
 

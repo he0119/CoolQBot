@@ -8,28 +8,16 @@ from typing import TYPE_CHECKING
 from urllib.parse import urljoin
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
-from ..model_support import USER_AGENT
+from ...config import plugin_config
+from ...model_support import USER_AGENT
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
     from decimal import Decimal
 
-    from ..config import ModelConfig
-
-
-class BaseQuotaConfig(BaseModel):
-    """额度查询的共用配置。"""
-
-    api_url: str = ""
-    """完整的额度接口地址；留空时回退到全局 LLM 服务地址。"""
-    api_key: str = ""
-    """额度接口密钥；留空时由具体 Provider 决定是否复用模型密钥。"""
-    proxy: str | None = None
-    """额度查询代理地址；留空时复用模型代理。"""
-    timeout: int = 10
-    """额度查询超时时间（秒）。"""
+    from ...config import BaseQuotaConfig, ModelConfig
 
 
 class QuotaError(Exception):
@@ -69,9 +57,6 @@ class QuotaProvider(ABC):
         """解析完整的额度查询地址。"""
         if self.config.api_url:
             return self.config.api_url
-
-        # 延迟导入，避免配置模型引用额度配置时产生循环依赖。
-        from ..config import plugin_config
 
         base_url = plugin_config.base_url or self.model.base_url
         if base_url:

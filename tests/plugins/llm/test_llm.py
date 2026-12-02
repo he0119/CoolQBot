@@ -40,7 +40,7 @@ def mock_models(mocker):
     mocker.patch.object(plugin_config, "models", [config])
     for module in ("dialogue", "management"):
         mocker.patch(f"src.plugins.llm.{module}.get_available_model_names", return_value=["test-model"])
-        mocker.patch(f"src.plugins.llm.{module}.get_model_name", return_value="test-model")
+    mocker.patch("src.plugins.llm.dialogue.get_model_name", return_value="test-model")
     mocker.patch("src.plugins.llm.handler.perf_counter", side_effect=count(10.0, 5.1))
     reaction = mocker.patch("src.plugins.llm.dialogue.send_reaction")
     return config, reaction

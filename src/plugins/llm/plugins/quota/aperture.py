@@ -1,19 +1,11 @@
 """Tailscale Aperture 额度查询 Provider。"""
 
 from decimal import Decimal
-from typing import Literal
 
 from pydantic import BaseModel
 
-from .base import BaseQuotaConfig, QuotaItem, QuotaProvider, QuotaResult
-
-
-class ApertureQuotaConfig(BaseQuotaConfig):
-    """Tailscale Aperture 额度接口配置。"""
-
-    provider: Literal["aperture"]
-    bucket: str = ""
-    """仅显示指定额度桶；留空时显示接口返回的全部额度桶。"""
+from ...config import ApertureQuotaConfig
+from .base import QuotaItem, QuotaProvider, QuotaResult
 
 
 class ApertureBucket(BaseModel):
