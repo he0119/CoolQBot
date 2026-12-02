@@ -365,7 +365,7 @@ def test_model_config_defaults(app: App):
 
 
 def test_legacy_zssm_resource_config_aliases(app: App):
-    """旧版 zssm 外部资源配置继续映射到通用 Web 配置。"""
+    """旧版解释模式设置仍可配置正文读取限制和网页搜索代理。"""
     from src.plugins.llm.config import ScopedConfig
 
     config = ScopedConfig.model_validate(
@@ -375,7 +375,6 @@ def test_legacy_zssm_resource_config_aliases(app: App):
             "zssm_max_pdf_pages": 3,
             "zssm_resource_timeout": 4,
             "zssm_resource_proxy": "http://proxy.example.com",
-            "zssm_resource_fake_ip_ranges": ["198.18.0.0/15", "198.51.100.0/24"],
         }
     )
 
@@ -384,7 +383,23 @@ def test_legacy_zssm_resource_config_aliases(app: App):
     assert config.web_fetch_max_pdf_pages == 3
     assert config.web_fetch_timeout == 4
     assert config.web_proxy == "http://proxy.example.com"
-    assert config.web_fetch_fake_ip_ranges == ["198.18.0.0/15", "198.51.100.0/24"]
+
+
+def test_retired_web_config_is_ignored(app: App):
+    """旧搜索选项及抓取虚拟地址设置不再生效。"""
+    from src.plugins.llm.config import ScopedConfig
+
+    config = ScopedConfig.model_validate(
+        {
+            "web_search_region": "us-en",
+            "web_search_safesearch": "off",
+            "web_search_backend": "bing",
+            "web_fetch_fake_ip_ranges": ["198.18.0.0/15"],
+            "zssm_resource_fake_ip_ranges": ["198.18.0.0/15"],
+        }
+    )
+
+    assert config == ScopedConfig()
 
 
 def test_resolve_falls_back_to_global(app: App, mocker):

@@ -229,12 +229,7 @@ OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，插件会
 
 超级管理员使用 `/llm model enable <模型名...>` 为本群增量启用一个或多个模型，使用 `/llm model disable <模型名...>` 增量禁用；两个命令都可增加 `--all` 操作全部模型，但不能同时指定具体模型。未设置过的群默认不启用任何模型。默认模型、临时 `--model`、额度查询以及 `zssm` 的解释和视觉模型都不能越过该列表。禁用正在使用的模型时，默认模型会切换到剩余列表第一项，解释和显式视觉模型设置会被清除，视觉模型随后从剩余列表中重新自动选择。
 
-模型需要查看网页或 PDF 正文时，可以调用 `read_message_links`。机器人按出现顺序选取并去重链接，最多选取 `LLM__ZSSM_MAX_RESOURCES` 条，默认为 2 条。工具每轮可下载一批链接，和 `web_fetch` 使用同一个读取入口。
-
-- 只接受不带登录凭据的 HTTP(S) 链接。下载前检查目标地址，重定向时重新检查。限制下载字节数和文本长度，PDF 会按配置的页数提取正文。
-- 域名解析到 `LLM__WEB_FETCH_FAKE_IP_RANGES` 配置的网段时放行，用于兼容透明代理的 fake-ip；直接在 URL 里填写这些 IP 仍会拒绝。
-- 直接读取公网时，Pydantic AI 会固定校验通过的 IP，随后下载和转换网页。配置 `LLM__WEB_PROXY` 或 `LLM__WEB_FETCH_FAKE_IP_RANGES` 时，机器人使用支持这两项配置的读取方式。
-- 使用代理读取时，地址检查与建立连接分别解析域名。配置 `LLM__WEB_PROXY` 后，实际能访问到的网络取决于代理。
+模型需要查看网页或 PDF 正文时，可以调用 `read_message_links`。机器人按出现顺序选取并去重链接，最多选取 `LLM__ZSSM_MAX_RESOURCES` 条，默认为 2 条。工具每轮可下载一批链接，和 `web_fetch` 使用相同的公网地址检查和读取限制。
 
 被解释的文字、关注点和图片描述以 JSON 数据传给模型，网页和 PDF 正文通过工具结果传入。提示词要求模型把这些内容当作待解释的数据。
 
@@ -242,11 +237,11 @@ OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，插件会
 
 每个 `LLMHandler` 使用随机会话亲和 ID 的前 8 位关联同一轮或多轮对话日志，不包含用户或群组标识。
 
-- `INFO`：记录会话开始/完成、工具名与参数名、Web 搜索/抓取、额度、TTS、回复方式、数量、结果规模和耗时。
+- `INFO`：记录会话开始/完成、工具名与参数名、额度、TTS、回复方式、数量、结果规模和耗时。
 - `DEBUG`：记录每次请求的配置模型、实际模型、工具调用数量、结束原因和 token 用量。
 - `WARNING`：记录失败阶段与异常类型；上游错误正文不会写入日志。
 
-日志不会记录提示词、用户/模型正文、工具参数值、搜索词、API key、TTS 令牌、群号、用户 ID、URL 路径或查询参数。Web 资源只记录主机名。
+插件日志不会记录提示词、用户/模型正文、工具参数值、搜索词、API key、TTS 令牌、群号、用户 ID、URL 路径或查询参数。
 
 ## 配置说明
 
@@ -276,21 +271,16 @@ LLM__MAX_REQUESTS=10
 # Agent 首次模型请求开始后的等待提示延迟，以及后续重复提示的间隔（秒）
 LLM__REQUEST_NOTICE_DELAY=20
 LLM__REQUEST_NOTICE_INTERVAL=30
-# 网页搜索配置；结果数量还会受模型传入的 max_results 限制
+# 单次网页搜索的结果数上限和超时时间（秒）
 LLM__WEB_SEARCH_MAX_RESULTS=5
 LLM__WEB_SEARCH_TIMEOUT=10
-LLM__WEB_SEARCH_REGION=wt-wt
-LLM__WEB_SEARCH_SAFESEARCH=moderate
-LLM__WEB_SEARCH_BACKEND=auto
-# 网页/PDF 读取限制，同时用于 zssm 自动读取外部资料
+# 可选，代理只用于网页搜索
+LLM__WEB_PROXY=
+# 网页和 PDF 的读取限制，zssm 读取消息链接时也使用这些限制
 LLM__WEB_FETCH_MAX_BYTES=10485760
 LLM__WEB_FETCH_MAX_CHARS=30000
 LLM__WEB_FETCH_MAX_PDF_PAGES=50
 LLM__WEB_FETCH_TIMEOUT=30
-# 可选，网页搜索以及下载网页与 PDF 时使用的代理
-LLM__WEB_PROXY=
-# 域名经透明代理解析到 fake-ip 时允许的网段
-LLM__WEB_FETCH_FAKE_IP_RANGES='["198.18.0.0/15"]'
 # 多轮对话等待用户输入的超时时间（秒）
 LLM__CONTEXT_TIMEOUT=120
 
@@ -475,18 +465,19 @@ DeepSeek 字段与鉴权方式以[官方余额接口文档](https://api-docs.dee
 | `query_fflogs_character_ranking` | 查询国服角色的 FFLogs 副本排名                |
 
 带 `-a|--agent` 的调用会按轮收集已加载插件提供的查询工具，`/agent` 是 `/chat -a` 的快捷写法。含链接的 `zssm` 可以按需读取消息中的链接。
-`web_search` 调用 Pydantic AI 的本地 DuckDuckGo 工具，按配置选择搜索后端并限制单次结果数。
-模型需要详细内容时，可继续调用 `web_fetch` 读取搜索结果。
-`web_fetch` 只接受 HTTP(S) URL，会校验每次重定向并拒绝本机、内网和其他非公网地址，同时限制下载大小、
-PDF 页数和提取字符数。两项工具返回的内容都带有“不可信外部数据”标记，来源 URL 会一并交给模型。
+`web_search` 使用 Pydantic AI 的 DuckDuckGo 搜索工具。模型只传入搜索词，单次结果数由 `LLM__WEB_SEARCH_MAX_RESULTS` 限制。
+模型需要查看正文时，可调用 `web_fetch` 读取搜索结果。两项工具都将来源链接交给模型，提示词要求模型把搜索结果和网页正文当作未经核实的外部资料。
+
+`web_fetch` 使用 Pydantic AI 的正文读取工具，只接受 HTTP(S) 链接。工具会检查每次重定向，只连接通过检查的公网地址。
+如果透明代理把域名解析成它分配的非公网地址，工具会拒绝读取。下载大小、提取字符数、PDF 提取页数和下载超时均可配置。
 
 物价查询默认使用猫小胖大区，也可以显式指定国服服务器或大区。
 时尚品鉴返回当前攻略及来源链接。配置 `FFLOGS_TOKEN` 后才会提供角色排名工具，调用时需要副本、角色名和服务器名。
 节假日工具返回查询日期、距离周末的天数、下一次放假和调休的日期。
 
 旧版 `LLM__ZSSM_MAX_RESOURCE_BYTES`、`LLM__ZSSM_MAX_RESOURCE_CHARS`、`LLM__ZSSM_MAX_PDF_PAGES`、
-`LLM__ZSSM_RESOURCE_TIMEOUT`、`LLM__ZSSM_RESOURCE_PROXY` 与 `LLM__ZSSM_RESOURCE_FAKE_IP_RANGES`
-仍作为上述通用 Web 配置的兼容别名，无需立即修改已有部署。
+`LLM__ZSSM_RESOURCE_TIMEOUT` 仍可作为对应读取配置的别名。
+`LLM__ZSSM_RESOURCE_PROXY` 仍是 `LLM__WEB_PROXY` 的别名。两种写法现在都只为网页搜索设置代理。
 
 ## 注册工具
 

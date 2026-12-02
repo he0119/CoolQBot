@@ -1379,7 +1379,8 @@ async def test_chat_executes_only_authorized_tools(app: App, mocker, respx_mock:
     endpoint = "https://chat.example.com/v1"
     chat_model = ModelConfig(name="text", base_url=endpoint)
     mocker.patch.object(plugin_config, "models", [chat_model])
-    searched = mocker.patch("ddgs.ddgs.DDGS.text", return_value=[])
+    results = [{"title": "示例结果", "href": "https://example.com/", "body": "示例摘要"}]
+    searched = mocker.patch("ddgs.ddgs.DDGS.text", return_value=results)
     image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"tool result")
     drew = mocker.patch(
         "src.plugins.llm.tools.image.ImageToolTurn.run",
@@ -1416,7 +1417,7 @@ async def test_chat_executes_only_authorized_tools(app: App, mocker, respx_mock:
         assert "generate_image" not in advertised
         searched.assert_called_once()
         drew.assert_not_awaited()
-        assert json.loads(search_output["content"])["query"] == "测试"
+        assert json.loads(search_output["content"]) == results
         assert "当前模式未启用工具 generate_image" in image_output["content"]
 
 

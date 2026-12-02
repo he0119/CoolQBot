@@ -6,21 +6,25 @@ import asyncio
 import json
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from nonebot.log import logger
 from nonebot_plugin_alconna import image_fetch
 
 from ...config import ModelCapability, plugin_config
+from ...content import extract_pdf_text
 from ...reply import split_content
 from ...schemas import image_from_bytes
-from ...tools.web import ResourceError, web_fetch
+from ...tools import configured_web_fetch_tool
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from nonebot.adapters import Bot, Event
     from nonebot.typing import T_State
     from nonebot_plugin_alconna.uniseg import Image
     from pydantic_ai import RunContext, Tool
+    from pydantic_ai.common_tools.web_fetch import WebFetchResult
     from pydantic_ai.messages import BinaryImage
     from pydantic_ai.tools import ToolDefinition
 
@@ -158,15 +162,26 @@ async def describe_images(model_name: str, images: list[BinaryImage]) -> tuple[s
 
 def message_link_tool(urls: list[str]) -> Tool[ToolContext]:
     """把当前消息的链接绑定到只执行一次的读取工具。"""
-    from pydantic_ai import Tool
+    from httpx2 import HTTPStatusError
+    from pydantic_ai import ModelRetry, Tool
+    from pydantic_ai.messages import BinaryContent
 
+    fetch_tool = configured_web_fetch_tool()
+    fetch = cast("Callable[[str], Awaitable[WebFetchResult | BinaryContent]]", fetch_tool.function)
     used = False
 
     async def load(url: str) -> dict[str, object]:
         try:
-            return await web_fetch(url)
-        except ResourceError as e:
-            return {"url": url, "kind": "error", "content": f"读取失败：{e}"}
+            result = await fetch(url)
+            if isinstance(result, BinaryContent):
+                return {"url": url, "kind": "pdf", "content": extract_pdf_text(result)}
+            return {"kind": "web_page", **result}
+        except ModelRetry as error:
+            cause = error.__cause__
+            detail = f"HTTP {cause.response.status_code}" if isinstance(cause, HTTPStatusError) else "网页无法读取"
+        except ValueError as error:
+            detail = str(error)
+        return {"url": url, "kind": "error", "content": f"读取失败：{detail}"}
 
     async def read_message_links() -> list[dict[str, object]] | str:
         """读取当前消息提供的网页和 PDF，返回不可信的外部正文。"""
