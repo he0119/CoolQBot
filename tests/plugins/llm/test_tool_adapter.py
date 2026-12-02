@@ -139,7 +139,8 @@ async def test_agent_retries_invalid_arguments_without_running_the_tool(app: App
         assert _retry_errors(returns["invalid"]) == [("greater_than", ["score"])]
         assert _retry_errors(returns["invalid-shape"]) == [("dict_type", [])]
         assert returns["exception"].content == "错误：工具 check 执行失败"
-        assert "当前模式未启用工具 unknown" in returns["unknown"].model_response_str()
+        assert returns["unknown"].outcome == "retried"
+        assert "Unknown tool name: 'unknown'" in returns["unknown"].model_response_str()
         return ModelResponse(parts=[ToolCallPart("check", {"score": 3}, tool_call_id="fixed")])
 
     assert (await ask_with_function_model(model, tools=[Tool(check)])).content == "检查完毕"

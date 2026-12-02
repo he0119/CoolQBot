@@ -1,4 +1,4 @@
-"""由 Pydantic AI 运行一次提问，插件负责群聊会话和请求预算。"""
+"""由 Pydantic AI 运行一次提问，插件负责群聊会话和收尾回复。"""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from .config import ModelCapability, plugin_config
 from .content import extract_pdf_text
@@ -69,18 +69,6 @@ LAST_TOOL_REQUEST_PROMPT = (
 RequestWaitNotifier = Callable[[int, int, int], Awaitable[None]]
 
 
-def _with_tool_denials(message: ModelMessage, allowed: frozenset[str]) -> ModelMessage:
-    if not isinstance(message, ModelRequest):
-        return message
-    parts = [
-        replace(part, content=f"错误：当前模式未启用工具 {part.tool_name}", outcome="denied", retry=None)
-        if isinstance(part, ToolReturnPart) and part.outcome == "retried" and part.tool_name not in allowed
-        else part
-        for part in message.parts
-    ]
-    return replace(message, parts=parts)
-
-
 def _request_limit_reply(messages: Sequence[ModelMessage], model: str) -> ModelResponse:
     """收尾失败时，按调用标识展示本轮已经取得的结果。"""
     pending: dict[tuple[str, str], deque[ToolCallPart]] = defaultdict(deque)
@@ -100,14 +88,13 @@ def _request_limit_reply(messages: Sequence[ModelMessage], model: str) -> ModelR
 
 @dataclass
 class _TurnPolicy(AbstractCapability[ToolContext]):
-    """控制模型请求的次数及最后一次请求，工具由 Agent 执行。"""
+    """根据 Agent 的预算准备收尾回复，收集群聊要展示的图片与用量。"""
 
-    allowed: frozenset[str]
-    limit: int
+    has_tools: bool
     prefix_length: int
     log_id: str
-    request_count: int = 0
-    tool_call_count: int = 0
+    run_usage: RunUsage = field(default_factory=RunUsage)
+    request_number: int = 0
     usage: RequestUsage = field(default_factory=RequestUsage)
     model: str = ""
     images: list[BinaryImage] = field(default_factory=list)
@@ -116,17 +103,19 @@ class _TurnPolicy(AbstractCapability[ToolContext]):
     async def wrap_model_request(
         self, ctx: RunContext[ToolContext], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
     ) -> ModelResponse:
-        self.request_count += 1
-        is_final = self.request_count == self.limit
-        messages = [_with_tool_denials(message, self.allowed) for message in request_context.messages]
+        # Agent 在收到响应后才会记录请求，等待提示需要显示已发出的这一次。
+        self.request_number = ctx.usage.requests + 1
+        limit = ctx.usage_limits.request_limit if ctx.usage_limits is not None else None
+        is_final = self.request_number == limit
+        messages = request_context.messages
         # 请求提示只发给这一次模型请求，Agent 的历史不包含它。
         outbound = list(messages)
         if is_final:
             outbound.append(ModelRequest([UserPromptPart(REQUEST_LIMIT_PROMPT)]))
             settings = {**(request_context.model_settings or {}), "tool_choice": "none"}
             request_context = replace(request_context, model_settings=settings)
-            logger.warning("LLM 模型请求达到上限，停止调用工具（会话={}，上限={}）", self.log_id, self.limit)
-        elif self.request_count == self.limit - 1 and self.request_count > 1:
+            logger.warning("LLM 模型请求达到上限，停止调用工具（会话={}，上限={}）", self.log_id, limit)
+        elif limit is not None and self.request_number > 1 and self.request_number == limit - 1:
             outbound.append(ModelRequest([UserPromptPart(LAST_TOOL_REQUEST_PROMPT)]))
         try:
             response = await handler(replace(request_context, messages=outbound))
@@ -144,9 +133,8 @@ class _TurnPolicy(AbstractCapability[ToolContext]):
         if is_final and (calls or not (completion.content.strip() or completion.images)):
             logger.warning("LLM 收尾回包无效，使用已取得的工具结果（会话={}）", self.log_id)
             return _request_limit_reply(messages[self.prefix_length :], self.model)
-        if calls and not self.allowed:
+        if calls and not self.has_tools:
             raise ProviderError("当前模式不允许工具调用")
-        self.tool_call_count += len(calls)
         if not response.text and not calls:
             if completion.content:
                 # Responses 把拒绝说明放在模型元数据中。作为助手回复回放，续聊能保留这段说明。
@@ -262,11 +250,10 @@ class LLMHandler:
         prompt = user_prompt(content, images)
         started_at = perf_counter()
         tools = [*collect_tools(enable_tools=self.enable_tools, allow_image=self.image_tool is not None), *extra_tools]
-        allowed = frozenset(tool.name for tool in tools)
-        turn = _TurnPolicy(allowed, self.max_requests, len(self._history), self.log_id)
+        turn = _TurnPolicy(bool(tools), len(self._history), self.log_id)
         tool_context = ToolContext(session_id=self.session_id)
         image_turn = None
-        if self.image_tool is not None and IMAGE_TOOL_NAME in allowed:
+        if self.image_tool is not None and any(tool.name == IMAGE_TOOL_NAME for tool in tools):
             image_turn = ImageToolTurn(self.session_id, self.session_affinity, self.image_tool, images)
             tool_context = ImageToolContext(session_id=self.session_id, image_turn=image_turn)
         logger.info(
@@ -280,7 +267,7 @@ class LLMHandler:
         )
         notice_task = (
             asyncio.create_task(self._send_request_wait_notices(on_request_wait, turn))
-            if on_request_wait and allowed
+            if on_request_wait and tools
             else None
         )
         try:
@@ -293,6 +280,7 @@ class LLMHandler:
                         toolsets=[FunctionToolset(tools)] if tools else [],
                         message_history=self._history or None,
                         usage_limits=UsageLimits(request_limit=self.max_requests),
+                        usage=turn.run_usage,
                         capabilities=[turn],
                     )
                 except UnexpectedModelBehavior:
@@ -322,7 +310,7 @@ class LLMHandler:
                 with suppress(asyncio.CancelledError):
                     await notice_task
 
-        self._remember_turn(new_messages, turn.images, allowed)
+        self._remember_turn(new_messages, turn.images)
         completion.usage = turn.usage
         completion.images = turn.images
         completion.model = turn.model or self.model.model
@@ -335,8 +323,8 @@ class LLMHandler:
             self.log_id,
             completion.model,
             completion.finish_reason,
-            turn.request_count,
-            turn.tool_call_count,
+            turn.request_number,
+            turn.run_usage.tool_calls,
             completion.usage.input_tokens,
             completion.usage.output_tokens,
             completion.usage.cache_read_tokens,
@@ -344,11 +332,10 @@ class LLMHandler:
         )
         return completion
 
-    def _remember_turn(self, messages: list[ModelMessage], images: list[BinaryImage], allowed: frozenset[str]) -> None:
+    def _remember_turn(self, messages: list[ModelMessage], images: list[BinaryImage]) -> None:
         self._turn_starts.append(len(self._history))
         for message in messages:
             if isinstance(message, ModelRequest):
-                message = _with_tool_denials(message, allowed)
                 parts = []
                 for part in message.parts:
                     if isinstance(part, ToolReturnPart) and isinstance(part.metadata, ImageResult):
@@ -365,23 +352,25 @@ class LLMHandler:
         while True:
             await asyncio.sleep(delay)
             count += 1
+            request_count = max(1, turn.request_number)
+            tool_call_count = turn.run_usage.tool_calls
             try:
-                await notify(count, max(1, turn.request_count), turn.tool_call_count)
+                await notify(count, request_count, tool_call_count)
             except Exception as e:
                 logger.opt(exception=e).debug(
                     "LLM 请求等待提示发送失败，已忽略（会话={}，次数={}，模型请求={}，工具调用={}）",
                     self.log_id,
                     count,
-                    turn.request_count,
-                    turn.tool_call_count,
+                    request_count,
+                    tool_call_count,
                 )
             else:
                 logger.info(
                     "LLM 会话发送请求等待提示（会话={}，次数={}，模型请求={}，工具调用={}）",
                     self.log_id,
                     count,
-                    turn.request_count,
-                    turn.tool_call_count,
+                    request_count,
+                    tool_call_count,
                 )
             delay = self.notice_interval
 

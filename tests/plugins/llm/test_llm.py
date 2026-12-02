@@ -1213,7 +1213,7 @@ async def test_request_wait_notice_replies_to_trigger_message(
 async def test_request_wait_notice_repeats_until_final_completion(
     app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
 ):
-    """等待提示从首次流式请求开始，并持续到工具后的最终回复完成。"""
+    """等待提示持续到回复完成，工具次数只统计成功执行的调用。"""
     from src.plugins.llm.config import plugin_config
     from src.plugins.llm.handler import LLMHandler
 
@@ -1238,7 +1238,13 @@ async def test_request_wait_notice_repeats_until_final_completion(
                             "id": "call_0",
                             "type": "function",
                             "function": {"name": "get_weather", "arguments": "{}"},
-                        }
+                        },
+                        {
+                            "index": 1,
+                            "id": "call_unknown",
+                            "type": "function",
+                            "function": {"name": "unknown", "arguments": "{}"},
+                        },
                     ]
                 },
             ),
@@ -1411,14 +1417,14 @@ async def test_chat_executes_only_authorized_tools(app: App, mocker, respx_mock:
         drew.assert_awaited_once_with("猫", use_reference=False)
         searched.assert_not_called()
         assert "生成了 1 张图片" in image_output["content"]
-        assert "当前模式未启用工具 web_search" in search_output["content"]
+        assert "Unknown tool name: 'web_search'" in search_output["content"]
     else:
         assert "web_search" in advertised
         assert "generate_image" not in advertised
         searched.assert_called_once()
         drew.assert_not_awaited()
         assert json.loads(search_output["content"]) == results
-        assert "当前模式未启用工具 generate_image" in image_output["content"]
+        assert "Unknown tool name: 'generate_image'" in image_output["content"]
 
 
 async def test_budget_guidance_does_not_change_rollback_history(

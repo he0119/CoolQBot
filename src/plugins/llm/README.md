@@ -10,7 +10,7 @@
 | `openai_responses`        | `{base_url}/responses`        | `Authorization: Bearer` | OpenAI Responses API                  |
 | `anthropic_messages`      | `{base_url}/v1/messages`      | `Authorization: Bearer` | Anthropic Claude                      |
 
-聊天和「这是什么」使用 Pydantic AI Agent 请求模型、执行工具，并在会话中保留原生消息。
+聊天和「这是什么」使用 Pydantic AI Agent 请求模型、执行工具，并在会话中保留原生消息。框架执行每轮请求的硬上限，检查工具名和参数，并统计成功执行的工具调用。
 机器人负责群组权限、按提问回滚、发送图片和在请求达到上限时生成收尾答案。[Pydantic AI Agent 文档](https://pydantic.dev/docs/ai/core-concepts/agent/)
 
 独立的 `openai_images` 模型使用 OpenAI 官方客户端生成静图和 GIF，也可上传参考图进行编辑。Responses 模型通过 Pydantic AI 调用内置绘图工具。
