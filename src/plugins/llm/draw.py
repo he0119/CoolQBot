@@ -36,7 +36,7 @@ from .reply import send_image_result, send_reaction
 from .rules import NON_PRIVATE_RULE
 
 if TYPE_CHECKING:
-    from pydantic_ai.messages import BinaryImage, ModelRequest, ModelResponse
+    from pydantic_ai.messages import BinaryImage, ModelRequest
 
 
 def draw_options() -> tuple[Option, ...]:
@@ -96,7 +96,7 @@ draw_cmd = on_alconna(
 class _DrawRound:
     requirements: ImageRequirements
     user_message: "ModelRequest"
-    image_record: "ModelResponse"
+    image_input: "ModelRequest"
 
 
 async def handle_draw(
@@ -141,9 +141,9 @@ async def handle_draw(
         message_id: str,
     ) -> None:
         await send_reaction("thinking", message_id=message_id)
-        history = [message for turn in rounds for message in (turn.user_message, turn.image_record)]
+        history = [message for turn in rounds for message in (turn.user_message, turn.image_input)]
         try:
-            result, image_record = await prepared.run(
+            result, image_input = await prepared.run(
                 prompt, session_affinity=session_affinity, images=references, history=history
             )
         except (ValueError, ProviderError) as error:
@@ -152,14 +152,14 @@ async def handle_draw(
         await send_reaction("done", message_id=message_id)
         await send_image_result(result)
         if use_context:
-            if image_record is None:
-                await matcher.finish("生图服务没有返回可续画的图片记录；已停止多轮绘图")
+            if image_input is None:
+                await matcher.finish("生图服务没有返回可作为参考的图片，已停止续画")
             from pydantic_ai.messages import ModelRequest, UserPromptPart
 
             from .model import user_prompt
 
             user_message = ModelRequest([UserPromptPart(user_prompt(prompt, references))])
-            rounds.append(_DrawRound(current_requirements, user_message, image_record))
+            rounds.append(_DrawRound(current_requirements, user_message, image_input))
 
     await draw_turn(task, requirements, text, images, msg_id)
     if not use_context:

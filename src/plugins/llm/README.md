@@ -8,12 +8,12 @@
 | ------------------------- | ----------------------------- | ----------------------- | ------------------------------------- |
 | `openai_chat_completions` | `{base_url}/chat/completions` | `Authorization: Bearer` | DeepSeek、OpenAI 兼容接口、硅基流动等 |
 | `openai_responses`        | `{base_url}/responses`        | `Authorization: Bearer` | OpenAI Responses API                  |
-| `anthropic_messages`      | `{base_url}/v1/messages`      | `x-api-key`             | Anthropic Claude                      |
+| `anthropic_messages`      | `{base_url}/v1/messages`      | `Authorization: Bearer` | Anthropic Claude                      |
 
 聊天和「这是什么」使用 Pydantic AI Agent 请求模型、执行工具，并在会话中保留原生消息。
 机器人负责群组权限、按提问回滚、发送图片和在请求达到上限时生成收尾答案。[Pydantic AI Agent 文档](https://pydantic.dev/docs/ai/core-concepts/agent/)
 
-普通静图可用框架的图像模型生成。GIF 动图和参考图上传使用 OpenAI 客户端，Responses 模型则可调用自己的绘图工具。
+独立的 `openai_images` 模型使用 OpenAI 官方客户端生成静图和 GIF，也可上传参考图进行编辑。Responses 模型通过 Pydantic AI 调用内置绘图工具。
 
 当前版本仍兼容旧名称 `chat`、`responses` 和 `anthropic`，加载配置时会输出弃用警告；
 这些旧名称将在下个版本移除，请尽快改用表中的完整协议名。
@@ -207,7 +207,7 @@ OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，插件会
 
 使用 OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，可以回复或附上静态 PNG、JPEG 或 WebP，
 再发送 `/draw 把背景改成蓝色` 来用参考图改图。每次改图时回复要改的图片即可。
-`/draw -c` 用于同一个 Responses 生图模型的多轮续画。每轮可用文字调整尺寸、比例等要求。回滚会一并恢复上一轮的图片记录和规格。
+`/draw -c` 用于同一个 Responses 生图模型的多轮续画。机器人会把已生成的图片作为参考图发送。每轮可用文字调整尺寸、比例等要求，回滚可恢复上一轮的图片和规格。
 
 管理员配置见下文的[生图模型配置](#生图模型配置)。
 
@@ -244,7 +244,7 @@ OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，插件会
 每个 `LLMHandler` 使用随机会话亲和 ID 的前 8 位关联同一轮或多轮对话日志，不包含用户或群组标识。
 
 - `INFO`：记录会话开始/完成、工具名与参数名、Web 搜索/抓取、额度、TTS、回复方式、数量、结果规模和耗时。
-- `DEBUG`：记录每轮 Provider 的协议、流式模式、消息/工具数量、结束原因和 token 用量。
+- `DEBUG`：记录每次请求的配置模型、实际模型、工具调用数量、结束原因和 token 用量。
 - `WARNING`：记录失败阶段与异常类型；上游错误正文不会写入日志。
 
 日志不会记录提示词、用户/模型正文、工具参数值、搜索词、API key、TTS 令牌、群号、用户 ID、URL 路径或查询参数。Web 资源只记录主机名。
@@ -375,7 +375,7 @@ LLM__TTS_MODEL=default
 | `prompt`       | 人设，留空时回退到 `LLM__PROMPT`                                               |
 | `proxy`        | 代理地址                                                                       |
 | `stream`       | 是否流式请求，留空时回退到 `LLM__STREAM`                                       |
-| `max_tokens`   | 最大输出 token 数（`anthropic` 必填，默认 4096）                               |
+| `max_tokens`   | 最大输出 token 数，Claude 请求在未配置时使用 4096                            |
 | `temperature`  | 采样温度                                                                       |
 | `timeout`      | 非流式请求超时时间（秒）                                                       |
 | `extra_body`   | 附加到请求体的额外字段，用于传各服务商特有参数                                 |
@@ -389,8 +389,7 @@ LLM__TTS_MODEL=default
 可通过 `extra_body.reasoning`、`extra_body.text` 配置，具体取值取决于所选模型。
 `max_tokens` 会转换为 `max_output_tokens`，包含推理 token；`temperature` 留空时不发送。
 
-插件在本地维护完整上下文，Responses 默认发送 `store: false`，并请求加密推理数据以兼容旧版
-接口；后续请求保留原始输出中的加密推理、助手 `phase` 和图片生成结果。可通过 `extra_body`
+插件在本地维护对话上下文，Responses 默认发送 `store: false`。Pydantic AI 负责请求和回传模型支持的加密推理数据。可通过 `extra_body`
 显式覆盖 `store`、`include` 等字段。接入方式参考 OpenAI 的
 [Responses 迁移指南](https://developers.openai.com/api/docs/guides/migrate-to-responses)、
 [推理上下文说明](https://developers.openai.com/api/docs/guides/reasoning)和

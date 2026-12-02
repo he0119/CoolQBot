@@ -13,6 +13,8 @@ from PIL import Image as PILImage
 from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11
+from tests.plugins.llm.test_image_providers import images_usage, make_images_reply, openai_image_error
+from tests.plugins.llm.test_providers import chat_usage, make_chat_reply, make_responses_reply, responses_image
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yA2sAAAAASUVORK5CYII=")
 SESSION = "QQClient_10000"
@@ -36,10 +38,7 @@ async def test_image_only_group_can_draw(app: App, mocker, respx_mock: MockRoute
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     await set_available_model_names(SESSION, [painter.name])
     route = respx_mock.post("https://images.example.com/v1/images/generations").mock(
-        return_value=httpx.Response(
-            200,
-            json={"data": [{"b64_json": base64.b64encode(PNG).decode()}], "usage": {"input_tokens": 7}},
-        )
+        return_value=image_response(PNG),
     )
 
     async with app.test_matcher() as ctx:
@@ -63,9 +62,7 @@ def make_image(output_format: str, *, frames: int = 1, size: tuple[int, int] = (
 
 
 def image_response(image: bytes) -> httpx.Response:
-    return httpx.Response(
-        200, json={"data": [{"b64_json": base64.b64encode(image).decode()}], "usage": {"input_tokens": 7}}
-    )
+    return httpx.Response(200, json=make_images_reply(image, usage=images_usage(7, 0)))
 
 
 async def test_draw_does_not_infer_output_from_quoted_caption(app: App, mocker, respx_mock: MockRouter):
@@ -381,7 +378,7 @@ async def test_bad_output_does_not_retry_and_records_returned_usage(
     assert "输入 7" in log.call_args.args[1]
 
 
-async def test_draw_context_reuses_connection_and_allows_size_change_and_rollback(app: App, mocker, respx_mock):
+async def test_draw_context_sends_local_image_and_allows_size_change_and_rollback(app: App, mocker, respx_mock):
     from nonebot_plugin_alconna import UniMessage
 
     from src.plugins.llm.config import ModelConfig, plugin_config
@@ -395,35 +392,34 @@ async def test_draw_context_reuses_connection_and_allows_size_change_and_rollbac
         base_url="https://painter.example.com/v1",
         api_key="painter-token",
         capabilities={"image_generation"},
-        image_sizes={"16x12", "32x24"},
-        extra_body={"size": "16x12", "frames": 2, "frame_duration_ms": 100},
+        image_sizes={"1024x1024", "1536x1024"},
+        extra_body={"size": "1024x1024", "frames": 2, "frame_duration_ms": 100},
     )
     mocker.patch.object(plugin_config, "models", [still, response_model])
     await set_available_model_names(SESSION, ["still", "context-painter"])
     await set_image_model_name(SESSION, "still")
     mocker.patch("src.plugins.llm.draw.send_reaction")
     mocker.patch.object(UniMessage, "send", autospec=True)
-    first_item = {
-        "type": "image_generation_call",
-        "id": "ig_1",
-        "status": "completed",
-        "result": base64.b64encode(make_image("PNG", size=(16, 12))).decode(),
+    first_item = responses_image(base64.b64encode(make_image("PNG", size=(1024, 1024))).decode())
+    second_item = {
+        **first_item,
+        "id": "ig_2",
+        "result": base64.b64encode(make_image("PNG", size=(1536, 1024))).decode(),
     }
-    second_item = {**first_item, "id": "ig_2", "result": base64.b64encode(make_image("PNG", size=(32, 24))).decode()}
     route = respx_mock.post("https://painter.example.com/v1/responses").mock(
         side_effect=[
-            httpx.Response(200, json={"status": "completed", "output": [item]})
+            httpx.Response(200, json=make_responses_reply([item], model=response_model.model))
             for item in (first_item, second_item, {**first_item, "id": "ig_3"})
         ],
     )
     async with app.test_matcher() as ctx:
         bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
-        event = fake_group_message_event_v11(message=Message("/draw -c --size 16x12 画猫"), user_id=10)
+        event = fake_group_message_event_v11(message=Message("/draw -c --size 1024x1024 画猫"), user_id=10)
         mocker.patch(
             "nonebot_plugin_waiter.prompt",
             side_effect=[
                 (UniMessage.text(text), str(message_id), event, bot, {})
-                for message_id, text in enumerate(("尺寸改成 32x24", "回滚", "改成蓝色", "结束"), start=43)
+                for message_id, text in enumerate(("尺寸改成 1536x1024", "回滚", "改成蓝色", "结束"), start=43)
             ],
         )
         ctx.receive_event(bot, event)
@@ -434,13 +430,19 @@ async def test_draw_context_reuses_connection_and_allows_size_change_and_rollbac
     assert first["model"] == second["model"] == third["model"] == "gpt-picture"
     assert all(call.request.headers["Authorization"] == "Bearer painter-token" for call in route.calls)
     assert len({call.request.headers["X-Session-Affinity"] for call in route.calls}) == 1
-    assert first["tools"] == third["tools"] == [{"type": "image_generation", "size": "16x12"}]
-    assert second["tools"] == [{"type": "image_generation", "size": "32x24"}]
+    assert all(body["store"] is False and "previous_response_id" not in body for body in (first, second, third))
+    assert first["tools"] == third["tools"]
+    assert first["tools"][0]["size"] == "1024x1024"
+    assert second["tools"][0]["size"] == "1536x1024"
     assert "frames" not in first
     assert "frame_duration_ms" not in first
-    assert second["input"][1] == third["input"][1] == first_item
+    assert second["input"][1] == third["input"][1]
+    assert third["input"][1]["role"] == "user"
+    (reference,) = third["input"][1]["content"]
+    assert reference["type"] == "input_image"
+    assert reference["image_url"] == f"data:image/png;base64,{first_item['result']}"
     assert len(third["input"]) == 3
-    assert third["input"][2]["content"] == [{"type": "input_text", "text": "改成蓝色"}]
+    assert third["input"][2]["content"] == "改成蓝色"
 
 
 async def test_chat_can_read_attachment_with_generate_only_image_model(app: App, mocker, respx_mock):
@@ -459,9 +461,7 @@ async def test_chat_can_read_attachment_with_generate_only_image_model(app: App,
     mocker.patch("src.plugins.llm.dialogue.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     chat = respx_mock.post("https://chat.example.com/v1/chat/completions").mock(
-        return_value=httpx.Response(
-            200, json={"model": "vision-chat", "choices": [{"message": {"content": "这是一只猫"}}]}
-        ),
+        return_value=httpx.Response(200, json=make_chat_reply("这是一只猫", model="vision-chat")),
     )
     async with app.test_matcher() as ctx:
         bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
@@ -502,14 +502,12 @@ async def test_chat_image_limit_and_failed_summary_preserve_image_and_history(ap
         side_effect=[
             httpx.Response(
                 200,
-                json={
-                    "model": "chat",
-                    "choices": [{"message": {"tool_calls": tool_calls}}],
-                    "usage": {"prompt_tokens": 2, "completion_tokens": 3},
-                },
+                json=make_chat_reply(
+                    None, model="chat", finish_reason="tool_calls", usage=chat_usage(2, 3), tool_calls=tool_calls
+                ),
             ),
-            httpx.Response(500, json={"error": {"message": "summary unavailable"}}),
-            httpx.Response(200, json={"model": "chat", "choices": [{"message": {"content": "刚才生成了一张猫图。"}}]}),
+            httpx.Response(500, json=openai_image_error("summary unavailable", kind="server_error")),
+            httpx.Response(200, json=make_chat_reply("刚才生成了一张猫图。", model="chat")),
         ]
     )
     painter = respx_mock.post("https://image.example.com/v1/images/generations").mock(return_value=image_response(PNG))
@@ -705,7 +703,7 @@ async def test_official_gif_presets_do_not_limit_explicit_sizes(
     gif = make_image("GIF", size=returned, frames=2) if returned else None
     if gif:
         send = mocker.patch.object(UniMessage, "send", autospec=True)
-    reply = image_response(gif) if gif else httpx.Response(400, json={"error": {"message": expected_error}})
+    reply = image_response(gif) if gif else httpx.Response(400, json=openai_image_error(expected_error))
     route = respx_mock.post("https://api.openai.com/v1/images/generations").mock(return_value=reply)
 
     async with app.test_matcher() as ctx:
@@ -919,7 +917,7 @@ async def test_official_draw_edits_a_replied_image(app: App, mocker, respx_mock:
     assert send.await_args_list[0].args[0].get(Image)[0].raw == output
 
 
-async def test_deliver_before_disclosing_no_responses_continuation(app: App, mocker, respx_mock: MockRouter):
+async def test_draw_delivers_image_without_usage_and_allows_continuation(app: App, mocker, respx_mock: MockRouter):
     from nonebot_plugin_alconna import Image, UniMessage
 
     from src.plugins.llm.config import ModelConfig, plugin_config
@@ -939,22 +937,18 @@ async def test_deliver_before_disclosing_no_responses_continuation(app: App, moc
     route = respx_mock.post("https://image.example.com/v1/responses").mock(
         return_value=httpx.Response(
             200,
-            json={
-                "status": "completed",
-                "output": [
-                    {"type": "image_generation_call", "result": base64.b64encode(PNG).decode()},
-                ],
-            },
+            json=make_responses_reply([responses_image(base64.b64encode(PNG).decode())], model=model.model),
         )
     )
 
     async with app.test_matcher() as ctx:
         bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
         event = fake_group_message_event_v11(message=Message("/draw -c 画猫"), user_id=10)
+        wait.return_value = (UniMessage.text("结束"), "43", event, bot, {})
         ctx.receive_event(bot, event)
-        ctx.should_call_send(event, "生图服务没有返回可续画的图片记录；已停止多轮绘图", True)
+        ctx.should_call_send(event, "已结束绘图", True)
 
     assert route.call_count == 1
     assert send.await_args_list[0].args[0].get(Image)[0].raw == PNG
     assert "服务未返回用量" in send.await_args_list[1].args[0].extract_plain_text()
-    wait.assert_not_awaited()
+    wait.assert_awaited_once()

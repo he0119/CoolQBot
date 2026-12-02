@@ -11,7 +11,7 @@ from .openai_image_limits import size_error
 if TYPE_CHECKING:
     from typing import TypeIs
 
-    from pydantic_ai.messages import BinaryImage, ModelResponse
+    from pydantic_ai.messages import BinaryImage, ModelRequest
     from pydantic_ai.usage import RequestUsage
 
     from .config import ImageFormat, ModelConfig
@@ -68,8 +68,8 @@ class GeneratedImages:
     images: list[BinaryImage] = field(default_factory=list)
     usage: RequestUsage | None = None
     """服务未返回 token 用量时为空。"""
-    continuation: ModelResponse | None = None
-    """可在同一 Responses 接入内回放的原生图片记录。"""
+    continuation: ModelRequest | None = None
+    """续画时发送的标准图片输入。"""
 
 
 def configured_image_defaults(parameters: dict[str, Any], *, animated: bool = False) -> ImageRequestOptions:

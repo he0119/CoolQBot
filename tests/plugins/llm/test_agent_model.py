@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import subprocess
@@ -16,8 +15,7 @@ import httpx2
 import pytest
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.messages import BinaryContent, FilePart, ModelRequest, SystemPromptPart, UserPromptPart
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.messages import BinaryContent
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 
@@ -25,22 +23,24 @@ from tests.plugins.llm.test_providers import (
     ANTHROPIC_MESSAGES,
     OPENAI_CHAT_COMPLETIONS,
     OPENAI_RESPONSES,
+    anthropic_stream,
+    chat_chunk,
+    chat_usage,
     make_anthropic_reply,
     make_chat_reply,
     make_config,
     make_responses_reply,
+    responses_created,
     responses_function_call,
     responses_stream,
     responses_text,
     responses_usage,
+    sse_response,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-
     from nonebug import App
     from pydantic_ai import RunContext
-    from pydantic_ai.messages import ModelMessage
     from pydantic_ai.models import ModelRequestContext
     from pytest_mock import MockerFixture
     from respx import MockRouter
@@ -91,19 +91,6 @@ _PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 16
 _PROMPTS = ("你是一个助手", "请用中文回答")
 
 
-class _PauseBeforeStreamCloses(httpx.AsyncByteStream):
-    def __init__(self, source: httpx.AsyncByteStream, received: asyncio.Event, release: asyncio.Event):
-        self.source = source
-        self.received = received
-        self.release = release
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        async for chunk in self.source:
-            yield chunk
-        self.received.set()
-        await self.release.wait()
-
-
 def _close_with_text(ctx: RunContext[None], request: ModelRequestContext) -> ModelRequestContext:
     if ctx.usage.requests:
         request.model_settings = ModelSettings(**(request.model_settings or {}))
@@ -117,13 +104,13 @@ async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: 
     from src.plugins.llm.model import open_model
 
     arguments = '{"city":"成都"}'
+    model_name = "test-model"
     if protocol == OPENAI_CHAT_COMPLETIONS:
         path = "/chat/completions"
         extra = {"tool_choice": "required"}
         first = make_chat_reply(
             None,
             finish_reason="tool_calls",
-            reasoning_content="需要查询",
             tool_calls=[
                 {
                     "id": "call_1",
@@ -131,23 +118,23 @@ async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: 
                     "function": {"name": "get_weather", "arguments": arguments},
                 }
             ],
-            usage={"prompt_tokens": 2, "completion_tokens": 1},
+            usage=chat_usage(2, 1),
         )
-        final = make_chat_reply("成都晴", usage={"prompt_tokens": 3, "completion_tokens": 2})
+        final = make_chat_reply("成都晴", usage=chat_usage(3, 2))
     elif protocol == OPENAI_RESPONSES:
         path = "/responses"
-        extra = {"tool_choice": "required", "tools": [{"type": "web_search"}]}
+        model_name = "gpt-5.4"
+        extra = {"tool_choice": "required", "tools": [{"type": "web_search"}], "store": False}
         reasoning = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "encrypted"}
-        first = make_responses_reply([reasoning, responses_function_call(arguments)], usage=responses_usage(2, 1))
-        final = make_responses_reply([responses_text("成都晴")], usage=responses_usage(3, 2))
+        first = make_responses_reply(
+            [reasoning, responses_function_call(arguments)], model=model_name, usage=responses_usage(2, 1)
+        )
+        final = make_responses_reply([responses_text("成都晴")], model=model_name, usage=responses_usage(3, 2))
     else:
         path = "/v1/messages"
         extra = {"tool_choice": {"type": "tool", "name": "get_weather"}}
         first = make_anthropic_reply(
-            [
-                {"type": "thinking", "thinking": "需要查询", "signature": "sig_1"},
-                {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "成都"}},
-            ],
+            [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "成都"}}],
             stop_reason="tool_use",
         )
         final = make_anthropic_reply(
@@ -156,7 +143,7 @@ async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: 
     route = respx_mock.post(f"https://api.example.com{path}").mock(
         side_effect=[httpx.Response(200, json=first), httpx.Response(200, json=final)]
     )
-    config = make_config(protocol, extra_body=extra, max_tokens=150)
+    config = make_config(protocol, model=model_name, extra_body=extra, max_tokens=150)
     create_client = mocker.spy(httpx2.AsyncClient, "__init__")
     cities = []
 
@@ -192,90 +179,137 @@ async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: 
 
     if protocol == OPENAI_CHAT_COMPLETIONS:
         assert final_payload["tool_choice"] == "none"
-        assert final_payload["max_tokens"] == 150
+        assert final_payload["max_completion_tokens"] == 150
         messages = final_payload["messages"]
         assert messages[:2] == [{"role": "system", "content": prompt} for prompt in _PROMPTS]
         assert messages[2]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
-        assert messages[3]["reasoning_content"] == "需要查询"
+        assert messages[3]["tool_calls"][0]["id"] == "call_1"
         assert messages[4] == {"role": "tool", "tool_call_id": "call_1", "content": "晴"}
         assert messages[-1] == {"role": "user", "content": "请总结"}
     elif protocol == OPENAI_RESPONSES:
         assert final_payload["tool_choice"] == "none"
         assert final_payload["max_output_tokens"] == 150
-        assert final_payload["instructions"] == "\n".join(_PROMPTS)
-        user, thinking, call, returned, closing = final_payload["input"]
+        assert final_payload["store"] is False
+        assert final_payload["input"][:2] == [{"role": "system", "content": prompt} for prompt in _PROMPTS]
+        user, thinking, call, returned, closing = final_payload["input"][2:]
         assert user["content"][1]["image_url"].startswith("data:image/png;base64,")
         assert thinking["encrypted_content"] == "encrypted"
         assert call["id"] == "fc_1"
         assert returned == {"type": "function_call_output", "call_id": "call_1", "output": "晴"}
-        assert closing["content"] == [{"type": "input_text", "text": "请总结"}]
-        assert [tool["type"] for tool in final_payload["tools"]] == ["function", "web_search"]
+        assert closing["content"] == "请总结"
+        assert {tool["type"] for tool in final_payload["tools"]} == {"function", "web_search"}
     else:
         assert final_payload["tool_choice"] == {"type": "none"}
         assert final_payload["max_tokens"] == 150
-        assert final_payload["system"] == "\n".join(_PROMPTS)
+        assert final_payload["system"] == "\n\n".join(_PROMPTS)
         user, assistant, *tail = final_payload["messages"]
-        assert [part["type"] for part in user["content"]] == ["image", "text"]
-        assert user["content"][0]["source"]["data"] == base64.b64encode(_PNG).decode()
-        assert assistant["content"][0]["signature"] == "sig_1"
+        assert {part["type"] for part in user["content"]} == {"image", "text"}
+        image = next(part for part in user["content"] if part["type"] == "image")
+        assert image["source"]["data"] == base64.b64encode(_PNG).decode()
+        assert assistant["content"][0]["id"] == "toolu_1"
         tail_parts = [part for message in tail for part in message["content"]]
-        assert tail_parts[0]["tool_use_id"] == "call_1"
+        assert tail_parts[0]["tool_use_id"] == "toolu_1"
         assert tail_parts[-1] == {"type": "text", "text": "请总结"}
 
 
-async def test_responses_model_consumes_each_terminal_snapshot(app: App, respx_mock: MockRouter):
-    from src.plugins.llm.model import open_model, response_completion
+@pytest.mark.parametrize("protocol", [OPENAI_CHAT_COMPLETIONS, OPENAI_RESPONSES, ANTHROPIC_MESSAGES])
+@pytest.mark.parametrize("limited", [False, True], ids=["断流", "达到长度限制"])
+async def test_incomplete_stream_does_not_run_tool(app: App, respx_mock: MockRouter, protocol: str, limited: bool):
+    """即使工具参数已收到，断流和达到长度限制都不能执行工具。"""
+    from src.plugins.llm.model import open_model
     from src.plugins.llm.model_support import ProviderError
-    from src.plugins.llm.responses_model import responses_images
 
-    record = {
-        "type": "image_generation_call",
-        "id": "ig_1",
-        "status": "completed",
-        "result": base64.b64encode(_PNG).decode(),
-    }
-    start = ("response.created", {"response": make_responses_reply(status="in_progress")})
-    complete = (
-        "response.completed",
-        {"response": make_responses_reply([responses_text("整段"), record], usage=responses_usage(0, 0))},
-    )
-    delta = (
-        "response.output_text.delta",
-        {"item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "半段"},
-    )
-    received, release = asyncio.Event(), asyncio.Event()
-    first = responses_stream(start, delta, complete)
-    assert isinstance(first.stream, httpx.AsyncByteStream)
-    first.stream = _PauseBeforeStreamCloses(first.stream, received, release)
+    arguments = '{"city":"成都"}'
+    if protocol == OPENAI_CHAT_COMPLETIONS:
+        path = "/chat/completions"
+        call = {
+            "index": 0,
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": arguments},
+        }
+        chunks = [chat_chunk({"role": "assistant", "tool_calls": [call]})]
+        if limited:
+            chunks.extend([chat_chunk({}, finish_reason="length"), "data: [DONE]\n\n"])
+        reply = sse_response(*chunks)
+    elif protocol == OPENAI_RESPONSES:
+        path = "/responses"
+        item = responses_function_call(arguments)
+        events = [
+            responses_created(),
+            (
+                "response.output_item.added",
+                {"output_index": 0, "item": responses_function_call("", status="in_progress")},
+            ),
+            ("response.function_call_arguments.delta", {"item_id": "fc_1", "output_index": 0, "delta": arguments}),
+            ("response.function_call_arguments.done", {"item_id": "fc_1", "output_index": 0, "arguments": arguments}),
+            ("response.output_item.done", {"output_index": 0, "item": item}),
+        ]
+        if limited:
+            terminal = make_responses_reply(
+                [item], status="incomplete", incomplete_details={"reason": "max_output_tokens"}
+            )
+            events.append(("response.incomplete", {"response": terminal}))
+        reply = responses_stream(*events)
+    else:
+        path = "/v1/messages"
+        tool = {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}
+        events = [
+            ("message_start", {"message": make_anthropic_reply([], stop_reason=None, usage={"output_tokens": 0})}),
+            ("content_block_start", {"index": 0, "content_block": tool}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "input_json_delta", "partial_json": arguments}}),
+            ("content_block_stop", {"index": 0}),
+        ]
+        if limited:
+            events.extend(
+                [
+                    (
+                        "message_delta",
+                        {"delta": {"stop_reason": "max_tokens", "stop_sequence": None}, "usage": {"output_tokens": 7}},
+                    ),
+                    ("message_stop", {}),
+                ]
+            )
+        reply = anthropic_stream(*events)
+    route = respx_mock.post(f"https://api.example.com{path}").mock(return_value=reply)
+    cities = []
+
+    def get_weather(city: str) -> str:
+        cities.append(city)
+        return "晴"
+
+    async with open_model(make_config(protocol, stream=True)) as model:
+        agent = Agent(model, tools=[get_weather])
+        with pytest.raises(ProviderError, match=r"未完成|finish_reason"):
+            await agent.run("天气怎么样")
+    assert route.call_count == 1
+    assert cities == []
+
+
+@pytest.mark.parametrize("arguments", ["oops", "[]"])
+async def test_responses_invalid_tool_args_are_rejected_by_agent(app: App, respx_mock: MockRouter, arguments: str):
+    """Agent 拒绝非 JSON 参数及非对象参数，并请模型改正。"""
+    from src.plugins.llm.model import open_model
+
     route = respx_mock.post("https://api.example.com/responses").mock(
-        side_effect=[first, responses_stream(start, delta)]
+        side_effect=[
+            httpx.Response(200, json=make_responses_reply([responses_function_call(arguments)])),
+            httpx.Response(200, json=make_responses_reply([responses_text("参数有误")])),
+        ]
     )
-    config = make_config(OPENAI_RESPONSES, stream=True)
-    messages: list[ModelMessage] = [ModelRequest([SystemPromptPart("系统提示"), UserPromptPart("你好")])]
-    async with open_model(config) as model:
-        params = ModelRequestParameters()
-        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
-            complete_request = tasks.create_task(model.request(messages, None, params))
-            await received.wait()
-            with pytest.raises(ProviderError, match="流式响应中断"):
-                await model.request(messages, None, params)
-            release.set()
-        response = complete_request.result()
+    cities = []
 
+    def get_weather(city: str) -> str:
+        cities.append(city)
+        return "晴"
+
+    async with open_model(make_config(OPENAI_RESPONSES)) as model:
+        result = await Agent(model, tools=[get_weather]).run("天气怎么样")
+
+    assert result.output == "参数有误"
+    assert cities == []
     assert route.call_count == 2
-    assert isinstance(messages[0], ModelRequest)
-    assert isinstance(messages[0].parts[0], SystemPromptPart)
-    assert any(isinstance(part, FilePart) and part.content.data == _PNG for part in response.parts)
-    assert response.provider_details is not None
-    assert response.provider_details["image_records"] == [record]
-    for _ in range(2):
-        completion = response_completion(response)
-        images = responses_images(response)
-        assert completion.content == "整段"
-        assert completion.usage.total_tokens == 0
-        assert completion.images[0].data == _PNG
-        assert images.usage is not None
-        assert images.usage.total_tokens == 0
-        assert images.continuation is not None
-        assert images.continuation.provider_details is not None
-        assert images.continuation.provider_details["image_records"] == [record]
+    payload = json.loads(route.calls.last.request.content)
+    retry = payload["input"][-1]
+    assert (retry["type"], retry["call_id"]) == ("function_call_output", "call_1")
+    assert retry["output"]

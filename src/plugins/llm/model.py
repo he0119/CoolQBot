@@ -1,4 +1,4 @@
-"""根据机器人配置打开原生模型，统一连接和网关请求选项。"""
+"""根据机器人配置打开 Pydantic AI 原生模型。"""
 
 from __future__ import annotations
 
@@ -8,17 +8,17 @@ from typing import TYPE_CHECKING
 
 import httpx2
 from nonebot.log import logger
-from pydantic_ai.messages import ModelRequest, SystemPromptPart, TextPart, ThinkingPart, ToolCallPart
+from pydantic_ai.messages import BinaryImage, TextPart, ThinkingPart
 from pydantic_ai.models.wrapper import WrapperModel
 
 from .config import ProviderName
-from .model_support import USER_AGENT, ProviderError, inspect_response, provider_errors
+from .model_support import USER_AGENT, ProviderError, provider_errors
 from .schemas import Completion
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator
 
-    from pydantic_ai.messages import BinaryImage, ModelMessage, ModelResponse, UserContent
+    from pydantic_ai.messages import ModelMessage, ModelResponse, UserContent
     from pydantic_ai.models import Model, ModelRequestParameters
     from pydantic_ai.settings import ModelSettings
 
@@ -33,21 +33,6 @@ def user_prompt(content: str, images: list[BinaryImage] | None) -> str | list[Us
     return parts
 
 
-def initial_system_parts(request: ModelRequest) -> list[SystemPromptPart]:
-    """取出 Agent 保存的开场系统提示词。"""
-    prompts: list[SystemPromptPart] = []
-    for part in request.parts:
-        if (
-            not isinstance(part, SystemPromptPart)
-            or part.scope != "conversation"
-            or part.dynamic_ref is not None
-            or part.context_id is not None
-        ):
-            break
-        prompts.append(part)
-    return prompts
-
-
 def _request_defaults(config: ModelConfig, session_affinity: str) -> ModelSettings:
     headers = {"User-Agent": USER_AGENT}
     if session_affinity:
@@ -60,24 +45,36 @@ def _request_defaults(config: ModelConfig, session_affinity: str) -> ModelSettin
     }
     if config.max_tokens is not None:
         settings["max_tokens"] = config.max_tokens
+    elif config.provider == ProviderName.ANTHROPIC_MESSAGES:
+        settings["max_tokens"] = 4096
     if config.temperature is not None:
         settings["temperature"] = config.temperature
     return settings
 
 
-def _validate_tool_calls(response: ModelResponse) -> None:
-    for part in response.parts:
-        if not isinstance(part, ToolCallPart) or not part.tool_name:
-            continue
-        try:
-            part.args_as_dict(raise_if_invalid=True)
-        except (ValueError, AssertionError, TypeError) as error:
-            text = "工具参数包含无效 JSON" if isinstance(error, ValueError) else "工具参数必须是 JSON 对象"
-            raise ProviderError(text) from error
+def _disable_raw_tool_choice(settings: ModelSettings, protocol: ProviderName) -> None:
+    """收尾请求的工具禁用优先于用户配置的原始请求参数。"""
+    if settings.get("tool_choice") != "none" or not isinstance(body := settings.get("extra_body"), dict):
+        return
+    body = body.copy()
+    if body.get("tools"):
+        body["tool_choice"] = {"type": "none"} if protocol == ProviderName.ANTHROPIC_MESSAGES else "none"
+    else:
+        body.pop("tool_choice", None)
+    settings["extra_body"] = body
+
+
+def _check_response(response: ModelResponse) -> None:
+    if response.finish_reason == "error":
+        raise ProviderError("模型请求失败或已取消")
+    if response.state != "complete":
+        raise ProviderError("模型响应未完成，请重试")
+    if response.tool_calls and response.finish_reason not in {"stop", "tool_call"}:
+        raise ProviderError("工具调用尚未完成，请增加 max_tokens 或重试")
 
 
 class _ConfiguredModel(WrapperModel):
-    """为原生模型应用机器人配置，读取完整的流式结果。"""
+    """保留机器人的请求配置、流式消费和错误提示。"""
 
     def __init__(self, model: Model, config: ModelConfig, session_affinity: str) -> None:
         super().__init__(model)
@@ -91,42 +88,24 @@ class _ConfiguredModel(WrapperModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
-        params = model_request_parameters
         settings = self.defaults | (model_settings or {})
-        protocol = self.config.provider
-        if protocol == ProviderName.OPENAI_RESPONSES:
-            from .responses_model import responses_settings, shape_responses_request
+        if self.config.provider == ProviderName.OPENAI_RESPONSES:
+            from .responses_model import responses_settings
 
-            settings = responses_settings(settings, params)
-            messages, params = shape_responses_request(messages, params)
-        elif protocol == ProviderName.ANTHROPIC_MESSAGES:
-            from .chat_compat import anthropic_settings, shape_anthropic_request
-
-            settings = anthropic_settings(settings, params)
-            messages, params = shape_anthropic_request(messages, params)
-        else:
-            from .chat_compat import chat_settings
-
-            settings = chat_settings(settings, params)
-
-        with provider_errors():
+            settings = responses_settings(settings, model_request_parameters)
+        _disable_raw_tool_choice(settings, self.config.provider)
+        with provider_errors(self.session_affinity):
             if self.config.stream:
-                async with self.wrapped.request_stream(messages, settings, params) as stream:
+                async with self.wrapped.request_stream(messages, settings, model_request_parameters) as stream:
                     async for _ in stream:
                         pass
                     response = stream.get()
-                    if protocol == ProviderName.OPENAI_RESPONSES:
-                        from .responses_model import finalize_responses_stream
-
-                        response = finalize_responses_stream(self.wrapped, response, settings, params)
             else:
-                response = await self.wrapped.request(messages, settings, params)
-            if protocol == ProviderName.OPENAI_CHAT_COMPLETIONS:
-                from .chat_compat import normalize_chat_response
-
-                response = normalize_chat_response(response)
-            else:
-                _validate_tool_calls(response)
+                response = await self.wrapped.request(messages, settings, model_request_parameters)
+        _check_response(response)
+        if response.provider_name == "deepseek" and not response.usage.cache_read_tokens:
+            # 原生模型已读取 DeepSeek 的用量字段，合并到机器人显示的缓存计数。
+            response.usage.cache_read_tokens = response.usage.details.get("prompt_cache_hit_tokens", 0)
         logger.debug(
             "LLM 请求完成（会话={}，配置模型={}，实际模型={}，结束原因={}，工具调用={}，I={}，O={}）",
             self.session_affinity[:8] or "-",
@@ -140,27 +119,51 @@ class _ConfiguredModel(WrapperModel):
         return response
 
 
+def _build_model(config: ModelConfig, client: httpx2.AsyncClient) -> Model:
+    if config.provider == ProviderName.OPENAI_RESPONSES:
+        from .responses_model import build_responses_model
+
+        return build_responses_model(config, client)
+    if config.provider == ProviderName.ANTHROPIC_MESSAGES:
+        from anthropic import AsyncAnthropic
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
+
+        sdk = AsyncAnthropic(
+            api_key=config.api_key or "unused", base_url=config.base_url, max_retries=0, http_client=client
+        )
+        return AnthropicModel(config.model, provider=AnthropicProvider(anthropic_client=sdk))
+    if config.provider == ProviderName.OPENAI_CHAT_COMPLETIONS:
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.profiles.openai import OpenAIModelProfile
+
+        if config.model.startswith("deepseek-"):
+            from pydantic_ai.providers.deepseek import DeepSeekProvider
+
+            provider = DeepSeekProvider(
+                api_key=config.api_key or "unused", base_url=config.base_url, http_client=client
+            )
+        else:
+            from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+            provider = OpenAICompatibleProvider(
+                "openai-compatible", api_key=config.api_key, base_url=config.base_url, http_client=client
+            )
+        return OpenAIChatModel(
+            config.model,
+            provider=provider,
+            profile=OpenAIModelProfile(openai_chat_streaming_requires_finish_reason=True),
+        )
+    raise ProviderError(f"{config.provider} 接口只能生图，不能对话")
+
+
 @asynccontextmanager
 async def open_model(config: ModelConfig, *, session_affinity: str = "", drawing: bool = False) -> AsyncIterator[Model]:
     """同一轮对话中的模型和工具请求共用一个客户端。"""
-    build: Callable[[ModelConfig, httpx2.AsyncClient], Model]
-    protocol = config.provider
-    if protocol == ProviderName.OPENAI_RESPONSES:
-        from .responses_model import build_responses_model, prepare_responses_chat_model
+    if config.provider == ProviderName.OPENAI_RESPONSES and not drawing:
+        from .responses_model import prepare_responses_chat_model
 
-        build = build_responses_model
-        if not drawing:
-            config = prepare_responses_chat_model(config)
-    elif protocol == ProviderName.ANTHROPIC_MESSAGES:
-        from .chat_compat import build_anthropic_model
-
-        build = build_anthropic_model
-    elif protocol == ProviderName.OPENAI_CHAT_COMPLETIONS:
-        from .chat_compat import build_chat_model
-
-        build = build_chat_model
-    else:
-        raise ProviderError(f"{protocol} 接口只能生图，不能对话")
+        config = prepare_responses_chat_model(config)
 
     async def prepare_http_request(request: httpx2.Request) -> None:
         request.headers.pop("openai-organization", None)
@@ -170,29 +173,16 @@ async def open_model(config: ModelConfig, *, session_affinity: str = "", drawing
         if not session_affinity:
             request.headers.pop("x-session-affinity", None)
 
-    async def inspect_http_response(response: httpx2.Response) -> None:
-        await inspect_response(response, config, session_affinity)
-        if config.stream and protocol == ProviderName.OPENAI_RESPONSES:
-            from .responses_model import inspect_responses_stream
-
-            inspect_responses_stream(response)
-        elif config.stream and protocol == ProviderName.OPENAI_CHAT_COMPLETIONS:
-            from .chat_compat import inspect_chat_stream
-
-            inspect_chat_stream(response)
-
     async with httpx2.AsyncClient(
-        proxy=config.proxy,
-        timeout=config.timeout,
-        event_hooks={"request": [prepare_http_request], "response": [inspect_http_response]},
+        proxy=config.proxy, timeout=config.timeout, event_hooks={"request": [prepare_http_request]}
     ) as client:
-        with provider_errors():
-            model = build(config, client)
+        with provider_errors(session_affinity):
+            model = _build_model(config, client)
         yield _ConfiguredModel(model, config, session_affinity)
 
 
 def response_completion(response: ModelResponse) -> Completion:
-    """从原生响应提取机器人要显示的内容与计数。"""
+    """从原生响应提取机器人要显示的文字、用量和图片。"""
     details = response.provider_details or {}
     text = "".join(part.content for part in response.parts if isinstance(part, TextPart))
     reasoning = "".join(part.content for part in response.parts if isinstance(part, ThinkingPart))
@@ -207,8 +197,5 @@ def response_completion(response: ModelResponse) -> Completion:
         model=response.model_name or "",
         finish_reason="tool_calls" if response.tool_calls else (response.finish_reason or ""),
     )
-    if "usage_reported" in details and any(part.part_kind == "file" for part in response.parts):
-        from .responses_model import responses_images
-
-        completion.images = responses_images(response).images
+    completion.images = [image for image in response.files if isinstance(image, BinaryImage)]
     return completion

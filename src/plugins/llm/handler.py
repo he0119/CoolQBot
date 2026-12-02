@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -62,12 +61,6 @@ LAST_TOOL_REQUEST_PROMPT = (
     "请一次性并行调用回答用户所必需的全部剩余工具；获得结果后的下一次请求只能生成最终答案。"
 )
 """在最后一次允许工具的请求末尾提示模型集中完成查询。"""
-
-DSML_TOOL_CALL_PATTERN = re.compile(
-    r"<[|｜]{1,2}DSML[|｜]{1,2}(?:tool_calls|invoke|parameter)\b",
-    re.IGNORECASE,
-)
-"""部分 DeepSeek 兼容服务在禁止工具后把私有工具协议降级到正文。"""
 
 RequestWaitNotifier = Callable[[int, int, int], Awaitable[None]]
 
@@ -148,11 +141,7 @@ class _TurnPolicy(AbstractCapability[ToolContext]):
         self.model = completion.model or self.model
         self.images.extend(completion.images)
         calls = response.tool_calls
-        if is_final and (
-            calls
-            or DSML_TOOL_CALL_PATTERN.search(completion.content)
-            or not (completion.content.strip() or completion.images)
-        ):
+        if is_final and (calls or not (completion.content.strip() or completion.images)):
             logger.warning("LLM 收尾回包无效，使用已取得的工具结果（会话={}）", self.log_id)
             return _request_limit_reply(messages[self.prefix_length :], self.model)
         if calls and not self.allowed:

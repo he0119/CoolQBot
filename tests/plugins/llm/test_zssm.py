@@ -15,6 +15,7 @@ from nonebug import App
 from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11, fake_private_message_event_v11
+from tests.plugins.llm.test_providers import chat_usage, make_chat_reply
 
 
 @pytest.fixture
@@ -136,22 +137,9 @@ async def test_zssm_uses_temporary_model(app: App, respx_mock: MockRouter, zssm_
     from src.plugins.llm.data_source import set_available_model_names
 
     await set_available_model_names("QQClient_10000", ["test-model", "temporary"])
-    route = respx_mock.post("https://temporary.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "temporary",
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {
-                            "role": "assistant",
-                            "content": '{"output":"临时模型解释","keywords":[],"blocked":false}',
-                        },
-                    }
-                ],
-            },
-        )
+    route = respx_mock.post("https://temporary.example.com/chat/completions").respond(
+        200,
+        json=make_chat_reply('{"output":"临时模型解释","keywords":[],"blocked":false}', model="temporary"),
     )
 
     async with app.test_matcher() as ctx:
@@ -233,31 +221,21 @@ async def test_zssm_explains_text_with_group_model(app: App, respx_mock: MockRou
     mocker.patch.object(plugin_config, "models", [default_model, explain_model])
     await set_available_model_names("QQClient_10000", ["test-model", "explain"])
     await set_zssm_model_name("QQClient_10000", "explain")
-    route = respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "explain-upstream",
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {
-                            "role": "assistant",
-                            "content": json.dumps(
-                                {
-                                    "output": "GIL 是 CPython 用来协调字节码执行的一把全局锁。",
-                                    "keywords": ["Python", "GIL"],
-                                    "blocked": False,
-                                },
-                                ensure_ascii=False,
-                            ),
-                            "reasoning_content": "这段推理不应展示",
-                        },
-                    }
-                ],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-            },
-        )
+    explanation = json.dumps(
+        {
+            "output": "GIL 是 CPython 用来协调字节码执行的一把全局锁。",
+            "keywords": ["Python", "GIL"],
+            "blocked": False,
+        },
+        ensure_ascii=False,
+    )
+    route = respx_mock.post("https://api.example.com/chat/completions").respond(
+        200,
+        json=make_chat_reply(
+            f"<think>这段推理不应展示</think>{explanation}",
+            model="explain-upstream",
+            usage=chat_usage(10, 5),
+        ),
     )
 
     async with app.test_matcher() as ctx:
@@ -280,6 +258,7 @@ async def test_zssm_explains_text_with_group_model(app: App, respx_mock: MockRou
     payload = json.loads(route.calls[0].request.content)
     assert payload["model"] == "explain-upstream"
     assert "tools" not in payload
+    assert "tool_choice" not in payload
     assert payload["messages"][0]["role"] == "system"
     assert "不可信数据" in payload["messages"][0]["content"]
     user_data = json.loads(payload["messages"][1]["content"])
@@ -301,22 +280,9 @@ async def test_zssm_explains_text_with_group_model(app: App, respx_mock: MockRou
 @respx.mock(assert_all_called=True)
 async def test_zssm_agent_option_enables_web_search(app: App, respx_mock: MockRouter, zssm_model):
     """-a 为本次解释开放包含网页搜索在内的工具。"""
-    route = respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "test-model",
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {
-                            "role": "assistant",
-                            "content": '{"output":"联网解释","keywords":[],"blocked":false}',
-                        },
-                    }
-                ],
-            },
-        )
+    route = respx_mock.post("https://api.example.com/chat/completions").respond(
+        200,
+        json=make_chat_reply('{"output":"联网解释","keywords":[],"blocked":false}'),
     )
 
     async with app.test_matcher() as ctx:
@@ -333,6 +299,7 @@ async def test_zssm_agent_option_enables_web_search(app: App, respx_mock: MockRo
         )
 
     payload = json.loads(route.calls[0].request.content)
+    assert payload.get("tool_choice", "auto") == "auto"
     tool_names = {tool["function"]["name"] for tool in payload["tools"]}
     assert {"web_search", "web_fetch"} <= tool_names
     user_message = next(message for message in payload["messages"] if message["role"] == "user")
@@ -350,22 +317,9 @@ async def test_zssm_render_option_sends_markdown_image(
     """-r 将本次解释渲染成图片，并保持回复关系。"""
     rendered = b"\x89PNG\r\n\x1a\nrendered"
     render_markdown = mocker.patch("src.plugins.llm.reply.try_render_markdown", return_value=rendered)
-    respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "test-model",
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {
-                            "role": "assistant",
-                            "content": '{"output":"**图片解释**","keywords":[],"blocked":false}',
-                        },
-                    }
-                ],
-            },
-        )
+    respx_mock.post("https://api.example.com/chat/completions").respond(
+        200,
+        json=make_chat_reply('{"output":"**图片解释**","keywords":[],"blocked":false}'),
     )
 
     async with app.test_matcher() as ctx:
@@ -462,22 +416,9 @@ async def test_zssm_logs_unexpected_failure_as_error(app: App, zssm_model, mocke
 @respx.mock(assert_all_called=True)
 async def test_zssm_separates_reply_and_focus(app: App, respx_mock: MockRouter, zssm_model):
     """回复消息是解释目标，命令后的文本只作为关注点。"""
-    route = respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "test-model",
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {
-                            "role": "assistant",
-                            "content": '{"output":"解释结果","keywords":[],"blocked":false}',
-                        },
-                    }
-                ],
-            },
-        )
+    route = respx_mock.post("https://api.example.com/chat/completions").respond(
+        200,
+        json=make_chat_reply('{"output":"解释结果","keywords":[],"blocked":false}'),
     )
     reply = OneBotReply(
         time=1,
@@ -493,13 +434,15 @@ async def test_zssm_separates_reply_and_focus(app: App, respx_mock: MockRouter, 
         bot = ctx.create_bot(base=Bot, adapter=adapter)
         event = fake_group_message_event_v11(
             message=Message("zssm 重点解释贝尔不等式"),
+            # 回复按消息 ID 缓存。使用单独的 ID，避免其他测试读到这条回复。
+            message_id=437,
             reply=reply,
         )
 
         ctx.receive_event(bot, event)
         ctx.should_call_send(
             event,
-            Message(MessageSegment.reply(1))
+            Message(MessageSegment.reply(event.message_id))
             + "解释结果\n\n---\n模型　test-model  \n统计　5.1s · 输入 0 · 输出 0 · 缓存 0 · 共 0",
             True,
         )
@@ -563,20 +506,13 @@ async def test_vision_model_describes_images(app: App, respx_mock: MockRouter, z
     model, _ = zssm_model
     model.capabilities.add("vision")
 
-    route = respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "vision-model",
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {"role": "assistant", "content": "图片 1：蓝色方块旁写着数字 42。"},
-                    }
-                ],
-                "usage": {"prompt_tokens": 8, "completion_tokens": 6},
-            },
-        )
+    route = respx_mock.post("https://api.example.com/chat/completions").respond(
+        200,
+        json=make_chat_reply(
+            "图片 1：蓝色方块旁写着数字 42。",
+            model="vision-model",
+            usage=chat_usage(8, 6),
+        ),
     )
     image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
 

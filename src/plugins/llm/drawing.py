@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import binascii
 from typing import TYPE_CHECKING, Any
 
 from .config import IMAGE_GENERATION_PROVIDERS, ModelCapability, ProviderName
@@ -16,7 +15,7 @@ from .drawing_options import (
     configured_image_defaults,
     declared_options_error,
 )
-from .model_support import USER_AGENT, ImageResponseError, ProviderError, decode_json_response, raise_for_error
+from .model_support import USER_AGENT, ImageResponseError, ProviderError, http_error_message
 from .openai_image_limits import (
     is_official_endpoint,
     supports_official_gif,
@@ -29,10 +28,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import httpx2
-    from pydantic_ai import ImageGenerationResult
-    from pydantic_ai.images.openai import OpenAIImageGenerationSettings
     from pydantic_ai.messages import BinaryImage, ModelMessage
-    from pydantic_ai.usage import RequestUsage
 
     from .config import ModelConfig
 
@@ -142,14 +138,6 @@ class ImagesClient:
         self.config = config
         self.session_affinity = session_affinity
 
-    def build_headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
-        if self.session_affinity:
-            headers["X-Session-Affinity"] = self.session_affinity
-        return headers
-
     def image_capabilities(self) -> ImageCapabilities:
         model, body = self.config, self.config.extra_body
         references = supports_official_image_edits(model.base_url, model.model)
@@ -252,157 +240,71 @@ class ImagesClient:
         form = {key: value for key, value in parameters.items() if key in _EDIT_FIELDS and value is not None}
         return await self._request_images(prompt, form, files=files)
 
-    def _native_settings(self, parameters: dict[str, Any]) -> OpenAIImageGenerationSettings:
-        remaining = parameters.copy()
-        settings: OpenAIImageGenerationSettings = {"extra_body": remaining}
-        size = remaining.get("size")
-        if isinstance(size, str):
-            remaining.pop("size")
-            if size and size != "auto" and uses_official_image_api(self.config.base_url, self.config.model):
-                width, height = size.split("x", 1)
-                settings["dimensions"] = (int(width), int(height))
-            else:
-                settings["openai_size"] = size
-        if (output_format := remaining.get("output_format")) in ("png", "jpeg", "webp"):
-            settings["openai_output_format"] = output_format
-            remaining.pop("output_format")
-        if (quality := remaining.get("quality")) in ("auto", "low", "medium", "high", "xhigh", "max"):
-            settings["openai_quality"] = quality
-            remaining.pop("quality")
-        if type(compression := remaining.get("output_compression")) is int:
-            settings["openai_output_compression"] = compression
-            remaining.pop("output_compression")
-        return settings
-
     async def _request_images(
         self, prompt: str, parameters: dict[str, Any], *, files: list[tuple[str, bytes, str]] | None = None
     ) -> GeneratedImages:
         import httpx2
         from openai import APIConnectionError, APIResponseValidationError, APIStatusError, APITimeoutError, AsyncOpenAI
-        from pydantic_ai import ImageGenerator
-        from pydantic_ai.exceptions import (
-            ModelAPIError,
-            ModelConnectionError,
-            ModelTimeoutError,
-            UnexpectedModelBehavior,
-        )
-        from pydantic_ai.images.openai import OpenAIImageGenerationModel
         from pydantic_ai.models import check_allow_model_requests
-        from pydantic_ai.providers.openai import OpenAIProvider
-
-        check_allow_model_requests()
-        # 框架不识别 GIF，不支持 DALL·E，并且改图的 multipart 文件名不可配置。
-        native = (
-            files is None
-            and parameters.get("output_format") != "gif"
-            and self.config.model not in _LEGACY_GENERATION_MODELS
-            and bool(prompt.strip())
-        )
-        operation = "图片编辑" if files else "图片生成"
-        headers = self.build_headers()
-        if files:
-            headers.pop("Content-Type")  # SDK 为改图表单设置 multipart 边界。
-
-        async def prepare_request(request: httpx2.Request) -> None:
-            for name in ("Authorization", "OpenAI-Organization", "OpenAI-Project", "X-Session-Affinity"):
-                request.headers.pop(name, None)
-            request.headers.update(headers)
-
-        data: dict[str, Any] | None = None
-        result: ImageGenerationResult | None = None
-
-        async def inspect_response(response: httpx2.Response) -> None:
-            nonlocal data
-            await response.aread()
-            # 保留框架结果中没有的用量报告状态，以及兼容网关的 HTTP 200 错误。
-            data = self._read_response(response)
-
-        hooks = {"request": [prepare_request], "response": [inspect_response] if native else []}
-        try:
-            async with httpx2.AsyncClient(proxy=self.config.proxy, event_hooks=hooks) as http_client:
-                sdk = AsyncOpenAI(
-                    # 密钥留空的网关仍可调用，实际请求不带占位密钥。
-                    api_key=self.config.api_key or "api-key-not-set",
-                    base_url=self.config.base_url.rstrip("/"),
-                    http_client=http_client,
-                    max_retries=0,
-                    timeout=self.config.timeout,
-                    # SDK 默认可能把缺少必填字段的响应交给框架，导致它读取不存在的属性。
-                    _strict_response_validation=native,
-                )
-                if native:
-                    generator = ImageGenerator(
-                        OpenAIImageGenerationModel(self.config.model, provider=OpenAIProvider(openai_client=sdk))
-                    )
-                    result = await generator.generate(prompt, settings=self._native_settings(parameters))
-                else:
-                    images = sdk.images.with_raw_response
-                    if files:
-                        raw = await images.edit(
-                            image=files, model=self.config.model, prompt=prompt, extra_body=parameters
-                        )
-                    else:
-                        raw = await images.generate(model=self.config.model, prompt=prompt, extra_body=parameters)
-                    data = self._read_response(raw.http_response)
-        except APIStatusError as e:
-            data = self._read_response(e.response)
-        except (APITimeoutError, ModelTimeoutError, httpx2.TimeoutException) as e:
-            raise ProviderError(f"{operation}请求超时，请稍后重试") from e
-        except (APIConnectionError, ModelConnectionError, httpx2.HTTPError) as e:
-            error = (e.__cause__ or e) if isinstance(e, ModelConnectionError) else e
-            cause = error.__cause__
-            if isinstance(cause, ProviderError):
-                raise cause from None
-            raise ProviderError(f"{operation}请求失败：{cause or error}") from e
-        except (APIResponseValidationError, ModelAPIError, UnexpectedModelBehavior) as e:
-            if data is None:
-                raise ProviderError(f"{operation}请求失败") from e
-            # 部分网关省略标准字段，服务也可能返回未预期的 GIF。只解析已收到的响应。
-
-        assert data is not None
-        if result is None:
-            return self._parse_images(data)
-        usage = self._parse_usage(data.get("usage"))
-        try:
-            output = [image_from_bytes(image.content.data) for image in result.images]
-        except ValueError as e:
-            raise ImageResponseError("生成图片的数据无效或格式不受支持", usage) from e
-        return GeneratedImages(images=output, usage=usage)
-
-    def _read_response(self, response: httpx2.Response) -> dict[str, Any]:
-        data = decode_json_response(response)
-        try:
-            raise_for_error(data, response.status_code)
-        except ProviderError as error:
-            if (usage := self._parse_usage(data.get("usage"))) is not None:
-                raise ImageResponseError(str(error), usage) from error
-            raise
-        return data
-
-    def _parse_images(self, data: dict[str, Any]) -> GeneratedImages:
-        usage = self._parse_usage(data.get("usage"))
-        items = data.get("data")
-        if not isinstance(items, list) or not items:
-            raise ImageResponseError("图片接口没有返回图片数据", usage)
-        images: list[BinaryImage] = []
-        for item in items:
-            encoded = item.get("b64_json") if isinstance(item, dict) else None
-            if not encoded:
-                raise ImageResponseError("图片接口没有返回 base64 数据", usage)
-            try:
-                raw = base64.b64decode(encoded, validate=True)
-                images.append(image_from_bytes(raw))
-            except (binascii.Error, TypeError, ValueError) as e:
-                raise ImageResponseError("生成图片的数据无效或格式不受支持", usage) from e
-        return GeneratedImages(images=images, usage=usage)
-
-    @staticmethod
-    def _parse_usage(raw: object) -> RequestUsage | None:
-        if not isinstance(raw, dict) or not raw.keys() & {"input_tokens", "output_tokens"}:
-            return None
         from pydantic_ai.usage import RequestUsage
 
-        return RequestUsage(
-            input_tokens=int(raw.get("input_tokens") or 0),
-            output_tokens=int(raw.get("output_tokens") or 0),
-        )
+        check_allow_model_requests()
+        operation = "图片编辑" if files else "图片生成"
+
+        async def prepare_request(request: httpx2.Request) -> None:
+            # 只使用本模型配置的认证和会话标识。
+            for name in ("OpenAI-Organization", "OpenAI-Project"):
+                request.headers.pop(name, None)
+            if self.config.api_key:
+                request.headers["Authorization"] = f"Bearer {self.config.api_key}"
+            else:
+                request.headers.pop("Authorization", None)
+            request.headers["User-Agent"] = USER_AGENT
+            if self.session_affinity:
+                request.headers["X-Session-Affinity"] = self.session_affinity
+            else:
+                request.headers.pop("X-Session-Affinity", None)
+
+        try:
+            async with httpx2.AsyncClient(
+                proxy=self.config.proxy, event_hooks={"request": [prepare_request]}
+            ) as client:
+                sdk = AsyncOpenAI(
+                    api_key=self.config.api_key or "unused",
+                    base_url=self.config.base_url.rstrip("/"),
+                    http_client=client,
+                    max_retries=0,
+                    timeout=self.config.timeout,
+                    _strict_response_validation=True,
+                )
+                if files:
+                    response = await sdk.images.edit(
+                        image=files, model=self.config.model, prompt=prompt, extra_body=parameters
+                    )
+                else:
+                    if self.config.model in _LEGACY_GENERATION_MODELS:
+                        parameters = {"response_format": "b64_json", **parameters}
+                    response = await sdk.images.generate(model=self.config.model, prompt=prompt, extra_body=parameters)
+        except (APITimeoutError, httpx2.TimeoutException) as error:
+            raise ProviderError(f"{operation}请求超时，请稍后重试") from error
+        except APIStatusError as error:
+            raise ProviderError(http_error_message(error.status_code, error.body)) from error
+        except (APIResponseValidationError, ValueError) as error:
+            raise ImageResponseError(f"{operation}返回的数据无效或格式不受支持", None) from error
+        except (APIConnectionError, httpx2.HTTPError) as error:
+            raise ProviderError(f"无法连接{operation}服务") from error
+
+        usage = None
+        if response.usage is not None:
+            usage = RequestUsage(input_tokens=response.usage.input_tokens, output_tokens=response.usage.output_tokens)
+        if not response.data:
+            raise ImageResponseError("图片接口没有返回图片数据", usage)
+        images = []
+        for image in response.data:
+            if not image.b64_json:
+                raise ImageResponseError("图片接口没有返回图片数据", usage)
+            try:
+                images.append(image_from_bytes(base64.b64decode(image.b64_json, validate=True)))
+            except ValueError as error:
+                raise ImageResponseError("生成图片的数据无效或格式不受支持", usage) from error
+        return GeneratedImages(images=images, usage=usage)

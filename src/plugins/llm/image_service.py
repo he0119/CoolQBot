@@ -29,7 +29,7 @@ from .schemas import ImageResult, format_usage
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from pydantic_ai.messages import BinaryImage, ModelMessage, ModelResponse
+    from pydantic_ai.messages import BinaryImage, ModelMessage, ModelRequest
 
 
 def _size_at_short_edge(ratio: tuple[int, int], edge: int) -> str:
@@ -148,7 +148,7 @@ class ImageTask:
         session_affinity: str,
         images: list[BinaryImage] | None = None,
         history: Sequence[ModelMessage] = (),
-    ) -> tuple[ImageResult, ModelResponse | None]:
+    ) -> tuple[ImageResult, ModelRequest | None]:
         if not prompt.strip():
             raise ProviderError("请提供绘图描述")
         started_at = perf_counter()
