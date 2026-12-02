@@ -1,9 +1,10 @@
-"""测试群组配置与工具注册表"""
+"""测试群组配置、模型用量和消息回复。"""
 
 from types import SimpleNamespace
 
 import pytest
 from nonebug import App
+from pydantic_ai.usage import RequestUsage
 
 
 async def test_get_model_name_denies_unconfigured_group(app: App, mocker):
@@ -325,8 +326,7 @@ async def test_set_and_get_tts_model(app: App, mocker):
 
 def test_model_config_defaults(app: App):
     """模型配置的默认值：模型名、服务地址和请求上限。"""
-    from src.plugins.llm.config import ModelCapability, ModelConfig, ScopedConfig
-    from src.plugins.llm.providers import ProviderName
+    from src.plugins.llm.config import ModelCapability, ModelConfig, ProviderName, ScopedConfig
 
     chat = ModelConfig(name="deepseek-chat")
     assert chat.model == "deepseek-chat"
@@ -414,122 +414,27 @@ def test_resolve_falls_back_to_global(app: App, mocker):
     assert plugin_config.get_model("a").api_key == ""
 
 
-async def test_tool_registry(app: App):
-    """工具注册与执行"""
-    from src.plugins.llm.schemas import ToolCall
-    from src.plugins.llm.tools import ToolRegistry
-
-    registry = ToolRegistry()
-
-    @registry.register("add", "计算两数之和")
-    def add(a: int, b: int) -> str:
-        """计算两数之和
-
-        Args:
-            a: 第一个数
-            b: 第二个数
-        """
-        return str(a + b)
-
-    params = registry.to_params()
-    assert params[0].name == "add"
-    assert params[0].parameters["properties"]["a"] == {"type": "integer", "description": "第一个数"}
-    assert params[0].parameters["required"] == ["a", "b"]
-
-    # 模型常把数字写成字符串，需要能容错
-    result = await registry.execute(ToolCall(id="1", name="add", arguments={"a": "1", "b": 2}))
-    assert result == "3"
-
-
-def test_tool_registry_resolves_postponed_annotations(app: App):
-    """future annotations 仍应生成正确的 JSON Schema 类型"""
-    from src.plugins.llm.tools import ToolRegistry
-
-    def configure(count: "int", enabled: "bool") -> str:
-        return f"{count}:{enabled}"
-
-    registry = ToolRegistry()
-    registry.register("configure", "修改配置")(configure)
-
-    properties = registry.to_params()[0].parameters["properties"]
-    assert properties["count"]["type"] == "integer"
-    assert properties["enabled"]["type"] == "boolean"
-
-
-async def test_tool_registry_errors(app: App):
-    """未注册工具与缺少参数时返回错误描述而非抛出异常"""
-    from src.plugins.llm.schemas import ToolCall
-    from src.plugins.llm.tools import ToolRegistry
-
-    registry = ToolRegistry()
-
-    @registry.register("greet", "打招呼")
-    def greet(name: str) -> str:
-        """打招呼
-
-        Args:
-            name: 名字
-        """
-        return f"你好，{name}"
-
-    unknown = await registry.execute(ToolCall(id="1", name="unknown", arguments={}))
-    missing = await registry.execute(ToolCall(id="2", name="greet", arguments={}))
-    assert isinstance(unknown, str)
-    assert isinstance(missing, str)
-    assert "未注册的工具" in unknown
-    assert "缺少必填参数" in missing
-
-
-async def test_tool_registry_logs_metadata_without_values(app: App, mocker):
-    """工具日志只记录工具名、参数名和结果规模，不记录参数值或结果正文。"""
-    from src.plugins.llm.schemas import ToolCall
-    from src.plugins.llm.tools import ToolRegistry
-
-    logger_info = mocker.patch("src.plugins.llm.tools.logger.info")
-    registry = ToolRegistry()
-
-    @registry.register("lookup", "查询数据")
-    def lookup(query: str, api_key: str) -> str:
-        return "private-result"
-
-    result = await registry.execute(
-        ToolCall(
-            id="1",
-            name="lookup",
-            arguments={"query": "private-query", "api_key": "secret-key"},
-        )
-    )
-
-    assert result == "private-result"
-    log_text = " ".join(str(item) for item in logger_info.call_args_list)
-    assert "lookup" in log_text
-    assert "query" in log_text
-    assert "api_key" in log_text
-    assert "private-query" not in log_text
-    assert "secret-key" not in log_text
-    assert "private-result" not in log_text
-
-
 def test_usage_normalizes_across_formats(app: App):
     """三种格式的用量统计归一化后可以直接相加"""
-    from src.plugins.llm.schemas import Usage
+    from src.plugins.llm.schemas import format_usage
 
-    chat = Usage(input_tokens=10, output_tokens=5)
-    anthropic = Usage(input_tokens=8, output_tokens=4, cache_read_tokens=2)
+    chat = RequestUsage(input_tokens=10, output_tokens=5)
+    anthropic = RequestUsage(input_tokens=8, output_tokens=4, cache_read_tokens=2)
 
     total = chat + anthropic
     assert total.input_tokens == 18
     assert total.output_tokens == 9
     assert total.total_tokens == 27
     assert total.cache_read_tokens == 2
+    assert format_usage(total) == "输入 18，输出 9，缓存命中 2"
 
 
 def test_split_content_extracts_think_tags(app: App):
     """兼容把推理内容混在正文 think 标签里的服务商"""
     from src.plugins.llm.reply import split_content
-    from src.plugins.llm.schemas import Completion, Message
+    from src.plugins.llm.schemas import Completion
 
-    completion = Completion(message=Message.assistant(content="<think>在想</think>你好"))
+    completion = Completion("<think>在想</think>你好", RequestUsage())
     content, reasoning = split_content(completion)
 
     assert content == "你好"
@@ -539,9 +444,9 @@ def test_split_content_extracts_think_tags(app: App):
 def test_format_output_quotes_multiline_thinking(app: App):
     """推理内容使用 Markdown 引用块，并保留段落结构"""
     from src.plugins.llm.reply import format_output
-    from src.plugins.llm.schemas import Completion, Message
+    from src.plugins.llm.schemas import Completion
 
-    completion = Completion(message=Message.assistant(content="回答", reasoning="第一段\n\n第二段"))
+    completion = Completion("回答", RequestUsage(), reasoning="第一段\n\n第二段")
 
     assert format_output(completion, with_thinking=True, with_statistics=False) == "> 第一段\n>\n> 第二段\n\n回答"
 
@@ -549,12 +454,12 @@ def test_format_output_quotes_multiline_thinking(app: App):
 def test_format_statistics_splits_model_chain(app: App):
     """模型链分行显示，token 用量使用中文标签与千分位"""
     from src.plugins.llm.reply import format_statistics
-    from src.plugins.llm.schemas import Completion, Message, Usage
+    from src.plugins.llm.schemas import Completion
 
     completion = Completion(
-        message=Message.assistant(),
+        content="",
         model="Qwen/Qwen3.6-35B-A3B→x-ai/grok-4.5",
-        usage=Usage(input_tokens=1538, output_tokens=1396, cache_read_tokens=128),
+        usage=RequestUsage(input_tokens=1538, output_tokens=1396, cache_read_tokens=128),
         elapsed_seconds=32.4,
     )
 
@@ -663,14 +568,13 @@ async def test_send_reaction_failure_does_not_interrupt_response(app: App, mocke
 
 async def test_group_image_model_setting(app: App, mocker):
     """生图模型需要显式能力，可按群设置和恢复自动选择。"""
-    from src.plugins.llm.config import ModelCapability, ModelConfig, plugin_config
+    from src.plugins.llm.config import ModelCapability, ModelConfig, ProviderName, plugin_config
     from src.plugins.llm.data_source import (
         clear_image_model_name,
         get_image_model_name,
         set_available_model_names,
         set_image_model_name,
     )
-    from src.plugins.llm.providers import ProviderName
 
     chat = ModelConfig(name="deepseek")
     painter = ModelConfig(
@@ -694,14 +598,13 @@ async def test_group_image_model_setting(app: App, mocker):
 
 async def test_group_image_model_validation(app: App, mocker):
     """生图模型必须已启用；能否生图只看声明的能力，Responses 模型也可以。"""
-    from src.plugins.llm.config import ModelCapability, ModelConfig, plugin_config
+    from src.plugins.llm.config import ModelCapability, ModelConfig, ProviderName, plugin_config
     from src.plugins.llm.data_source import (
         get_image_model_name,
         set_available_model_names,
         set_image_model_name,
         set_model_name,
     )
-    from src.plugins.llm.providers import ProviderName
 
     chat = ModelConfig(name="deepseek")
     painter = ModelConfig(
@@ -720,13 +623,3 @@ async def test_group_image_model_validation(app: App, mocker):
     assert await get_image_model_name("QQClient_10000") == "gpt-painter"
     await set_image_model_name("QQClient_10000", "gpt-painter")
     await set_model_name("QQClient_10000", "gpt-painter")
-
-
-async def test_generate_image_tool_requires_context(app: App):
-    """生图工具缺少会话上下文时返回错误文本，不抛异常。"""
-    from src.plugins.llm.schemas import ToolCall
-    from src.plugins.llm.tools import registry
-
-    result = await registry.execute(ToolCall(id="call_1", name="generate_image", arguments={"prompt": "猫"}))
-    assert isinstance(result, str)
-    assert "缺少运行上下文" in result

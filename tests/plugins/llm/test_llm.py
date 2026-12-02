@@ -315,7 +315,7 @@ async def test_responses_refusal_is_sent_and_can_be_rolled_back(app: App, mock_m
     from nonebot_plugin_alconna import UniMessage
 
     from src.plugins.llm import chat_cmd
-    from src.plugins.llm.providers import ProviderName
+    from src.plugins.llm.config import ProviderName
 
     model, _ = mock_models
     model.provider = ProviderName.OPENAI_RESPONSES
@@ -1313,7 +1313,7 @@ async def test_request_wait_notice_is_cancelled_when_initial_request_fails(
     """首次模型请求异常时也会取消并等待提示任务退出。"""
     from src.plugins.llm.config import plugin_config
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.providers import ProviderError
+    from src.plugins.llm.model_support import ProviderError
 
     notice_started = asyncio.Event()
     notice_cancelled = asyncio.Event()
@@ -1456,9 +1456,10 @@ async def test_request_limit_generates_final_response_with_tool_choice_none(
     app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
 ):
     """最后一次请求保留缓存前缀和工具定义，并以显式 none 生成收尾回复。"""
+    from pydantic_ai.usage import RequestUsage
+
     from src.plugins.llm.config import plugin_config
     from src.plugins.llm.handler import REQUEST_BUDGET_PROMPT, REQUEST_LIMIT_PROMPT, LLMHandler
-    from src.plugins.llm.schemas import Usage
 
     mocker.patch.object(plugin_config, "max_requests", 2)
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
@@ -1478,7 +1479,7 @@ async def test_request_limit_generates_final_response_with_tool_choice_none(
     completion = await handler.ask("天气")
 
     assert completion.content == "根据已有天气信息：晴。"
-    assert completion.usage == Usage(input_tokens=6, output_tokens=8)
+    assert completion.usage == RequestUsage(input_tokens=6, output_tokens=8)
     assert completion.model == "final-model"
     weather_tool.assert_awaited_once_with()
     first, final = [json.loads(call.request.content) for call in route.calls]
@@ -1539,7 +1540,7 @@ async def test_request_limit_uses_completed_results_when_final_response_is_unusa
     assert "get_weather（{}）\n晴" in completion.content
     assert "DSML" not in completion.content
     assert "忽略重复的工具调用" not in completion.content
-    assert not completion.tool_calls
+    assert completion.finish_reason == "stop"
     final_request = json.loads(route.calls[1].request.content)
     assert final_request["tool_choice"] == "none"
 
@@ -1589,7 +1590,7 @@ async def test_penultimate_request_warns_model_to_finish_tool_calls(
 async def test_disabled_tools_are_not_executed(app: App, mock_models, respx_mock: MockRouter, weather_tool):
     """关闭工具后拒绝服务端发来的工具调用，续聊也不带上失败请求。"""
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.providers import ProviderError
+    from src.plugins.llm.model_support import ProviderError
 
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
         side_effect=[
@@ -1619,10 +1620,10 @@ async def test_disabled_tools_are_not_executed(app: App, mock_models, respx_mock
 async def test_images_require_declared_vision_capability(app: App, mock_models):
     """图片请求必须由模型配置显式声明 vision 能力。"""
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.schemas import ImageContent
+    from src.plugins.llm.schemas import image_from_bytes
 
     handler = LLMHandler("test-model")
-    image = ImageContent.from_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
 
     with pytest.raises(ValueError, match="未声明 vision 能力"):
         await handler.ask("解释图片", [image])
@@ -1632,7 +1633,7 @@ async def test_images_require_declared_vision_capability(app: App, mock_models):
 async def test_declared_vision_model_uses_single_request(app: App, respx_mock: MockRouter, mock_models):
     """声明 vision 的模型直接接收图片，不经过额外模型调用。"""
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.schemas import ImageContent
+    from src.plugins.llm.schemas import image_from_bytes
 
     model, _ = mock_models
     model.capabilities.add("vision")
@@ -1645,7 +1646,7 @@ async def test_declared_vision_model_uses_single_request(app: App, respx_mock: M
             },
         )
     )
-    image = ImageContent.from_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
     handler = LLMHandler("test-model", enable_tools=False)
 
     completion = await handler.ask("解释图片", [image])
@@ -1657,7 +1658,7 @@ async def test_declared_vision_model_uses_single_request(app: App, respx_mock: M
     text, picture = payload["messages"][-1]["content"]
     assert text == {"type": "text", "text": "解释图片"}
     assert picture["type"] == "image_url"
-    assert picture["image_url"]["url"] == image.to_data_uri()
+    assert picture["image_url"]["url"] == image.data_uri
 
 
 async def test_vision_only_model_is_rejected_for_text_dialogue(app: App, mock_models, mocker):
@@ -2125,9 +2126,8 @@ async def test_superuser_enables_models_with_provider_paths(app: App, mocker):
 async def test_admin_sets_group_zssm_models(app: App, respx_mock: MockRouter, mocker):
     """群管理员可分别设置本群解释模型和视觉模型。"""
     from src.plugins.llm import llm_cmd
-    from src.plugins.llm.config import ModelCapability, ModelConfig, plugin_config
+    from src.plugins.llm.config import ModelCapability, ModelConfig, ProviderName, plugin_config
     from src.plugins.llm.data_source import get_zssm_model_name, get_zssm_vision_model_name
-    from src.plugins.llm.providers import ProviderName
 
     mocker.patch.object(
         plugin_config,
@@ -2377,16 +2377,17 @@ async def test_chat_with_empty_registry_sends_no_tools(app: App, mock_models, mo
 async def test_send_image_only_sends_statistics(app: App, mock_models, mocker):
     """只有图片时，先发原图再补一条统计信息。"""
     from nonebot_plugin_alconna import UniMessage
+    from pydantic_ai.usage import RequestUsage
 
     from src.plugins.llm.reply import ReplySender
-    from src.plugins.llm.schemas import Completion, ImageContent, Message, Usage
+    from src.plugins.llm.schemas import Completion, image_from_bytes
 
     send = mocker.patch.object(UniMessage, "send", autospec=True)
-    image = ImageContent.from_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
     completion = Completion(
-        message=Message.assistant(),
+        content="",
         images=[image],
-        usage=Usage(input_tokens=1, output_tokens=2),
+        usage=RequestUsage(input_tokens=1, output_tokens=2),
         model="test-model",
         elapsed_seconds=1.0,
     )
@@ -2418,7 +2419,7 @@ async def test_generate_image_tool_errors(app: App, mocker):
     """工具启用、群选型和服务错误分别在实际请求时检查。"""
     from src.plugins.llm.config import ModelConfig, plugin_config
     from src.plugins.llm.data_source import set_available_model_names
-    from src.plugins.llm.providers import ImagesClient, ProviderError
+    from src.plugins.llm.model_support import ProviderError
     from src.plugins.llm.tools import ToolContext
     from src.plugins.llm.tools.image import ImageToolContext, ImageToolOptions, ImageToolTurn, generate_image
 
@@ -2438,7 +2439,7 @@ async def test_generate_image_tool_errors(app: App, mocker):
     result = await generate_image("一只猫", context=tool_context(text.name))
     assert "未声明 image_generation 能力" in result.text
 
-    mocker.patch.object(ImagesClient, "generate", side_effect=ProviderError("boom"))
+    mocker.patch("src.plugins.llm.image_service.generate_images", side_effect=ProviderError("boom"))
     result = await generate_image("一只猫", context=tool_context(painter.name))
     assert "生成图片失败：boom" in result.text
 
@@ -2448,11 +2449,11 @@ async def test_image_only_chat_delivers_tool_image_and_replays_text(
 ):
     """只开放生图工具，回复保留原图，之后的模型请求只重放工具结果文本。"""
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.schemas import ImageContent
+    from src.plugins.llm.schemas import image_from_bytes
     from src.plugins.llm.tools import ToolRegistry, ToolResult
     from src.plugins.llm.tools.image import ImageToolOptions
 
-    image = ImageContent.from_bytes(b"\x89PNG\r\n\x1a\n" + b"tool result")
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"tool result")
     registry = ToolRegistry()
 
     @registry.register("generate_image", "生成图片")
@@ -2493,9 +2494,8 @@ async def test_image_only_chat_delivers_tool_image_and_replays_text(
 async def test_llm_model_set_and_clear_image(app: App, mocker):
     """管理员可以设置和清除本群生图模型。"""
     from src.plugins.llm import llm_cmd
-    from src.plugins.llm.config import ModelCapability, ModelConfig, plugin_config
+    from src.plugins.llm.config import ModelCapability, ModelConfig, ProviderName, plugin_config
     from src.plugins.llm.data_source import get_image_model_name, set_available_model_names
-    from src.plugins.llm.providers import ProviderName
 
     chat = ModelConfig(name="test-model")
     painter = ModelConfig(
@@ -2531,10 +2531,9 @@ async def test_llm_model_set_and_clear_image(app: App, mocker):
 
 async def test_image_tool_requires_explicit_option(app: App, mocker):
     """生图会产生费用：/chat -a 不再自动带上生图工具，只有 -i/--image 显式要求时才开放。"""
-    from src.plugins.llm.config import ModelConfig, plugin_config
+    from src.plugins.llm.config import ModelConfig, ProviderName, plugin_config
     from src.plugins.llm.data_source import set_available_model_names
     from src.plugins.llm.dialogue import _create_dialogue
-    from src.plugins.llm.providers import ProviderName
 
     chat_model = ModelConfig(name="test-model")
     painter = ModelConfig(name="painter", provider=ProviderName.OPENAI_IMAGES, base_url="https://images.example.com")

@@ -9,8 +9,12 @@ from typing import TYPE_CHECKING, Any
 from .openai_image_limits import size_error
 
 if TYPE_CHECKING:
-    from ..config import ModelConfig
-    from ..schemas import ImageContent, Message, Usage
+    from typing import TypeIs
+
+    from pydantic_ai.messages import BinaryImage, ModelResponse
+    from pydantic_ai.usage import RequestUsage
+
+    from .config import ImageFormat, ModelConfig
 
 
 _STATIC_FORMATS = frozenset({"png", "jpeg", "webp"})
@@ -19,6 +23,10 @@ _FIXED_OFFICIAL_SIZES = frozenset({"auto", "1024x1024", "1024x1536", "1536x1024"
 _SIZE_PATTERN = re.compile(r"[1-9][0-9]{0,4}x[1-9][0-9]{0,4}")
 ANIMATION_FIELDS = frozenset({"frames", "frame_count", "frame_duration", "frame_duration_ms", "duration"})
 FRAME_COUNT_ERROR = "官方 GIF 帧数必须是 2 至 16 之间的整数"
+
+
+def is_image_format(value: object) -> TypeIs[ImageFormat]:
+    return isinstance(value, str) and value in _FORMATS
 
 
 @dataclass(frozen=True)
@@ -57,10 +65,10 @@ class ImageCapabilities:
 class GeneratedImages:
     """一次图片生成的结果。"""
 
-    images: list[ImageContent] = field(default_factory=list)
-    usage: Usage | None = None
+    images: list[BinaryImage] = field(default_factory=list)
+    usage: RequestUsage | None = None
     """服务未返回 token 用量时为空。"""
-    continuation: Message | None = None
+    continuation: ModelResponse | None = None
     """可在同一 Responses 接入内回放的原生图片记录。"""
 
 
@@ -87,7 +95,7 @@ def declared_options_error(
     output_format = effective.get("output_format")
     if output_format is None or output_format == "":
         output_format = "png"
-    if not isinstance(output_format, str) or output_format not in _FORMATS:
+    if not is_image_format(output_format):
         return "图片格式仅支持 gif、png、jpeg、webp"
     default_format = capabilities.defaults.output_format
     if (

@@ -19,7 +19,7 @@ from ...data_source import (
     get_zssm_model_name,
     get_zssm_vision_model_name,
 )
-from ...providers import ProviderError
+from ...model_support import ProviderError
 from ...reply import ReplySender, send_reaction, split_content
 from ...rules import NON_PRIVATE_RULE
 from .data_source import (
@@ -169,7 +169,7 @@ async def zssm_handle(
             completion.elapsed_seconds += vision_completion.elapsed_seconds
             completion.model = f"{vision_completion.model}→{completion.model}"
         content_text, _ = split_content(completion)
-        completion.message.content = format_explain_response(content_text)
+        completion.content = format_explain_response(content_text)
     except (ProviderError, ValueError) as e:
         logger.warning(
             "解释模式失败（会话={}，模型={}，阶段={}，错误类型={}，错误={}）",

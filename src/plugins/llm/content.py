@@ -3,12 +3,17 @@
 把当前消息和被回复的消息拆成文字与图片，并标明两者的关系，避免模型混淆。
 """
 
+from typing import TYPE_CHECKING
+
 from nonebot.adapters import Bot, Event
 from nonebot.typing import T_State
 from nonebot_plugin_alconna import Image, Match, MsgId, UniMessage, get_message_id, image_fetch
 from nonebot_plugin_alconna.builtins.extensions.reply import ReplyRecordExtension
 
-from .schemas import ImageContent
+from .schemas import image_from_bytes
+
+if TYPE_CHECKING:
+    from pydantic_ai.messages import BinaryImage
 
 
 def extract_follow_up(event: Event, bot: Bot, state: T_State) -> tuple[UniMessage, str, Event, Bot, T_State]:
@@ -23,7 +28,7 @@ async def extract_dialogue_content(
     bot: Bot,
     event: Event,
     state: T_State,
-) -> tuple[str, list[ImageContent] | None]:
+) -> "tuple[str, list[BinaryImage] | None]":
     """分别提取当前消息与被回复消息，并编码其回复关系。"""
     current_message = content.result if content.available else UniMessage()
     reply_message = UniMessage()
@@ -91,12 +96,12 @@ async def fetch_message_images(
     event: Event,
     bot: Bot,
     state: T_State,
-) -> list[ImageContent]:
+) -> "list[BinaryImage]":
     """读取一条消息中的全部图片。"""
-    images: list[ImageContent] = []
+    images: list[BinaryImage] = []
     for image in image_segments:
         data = await image_fetch(event, bot, state, image)
         if not data:
             raise ValueError("图片读取失败")
-        images.append(ImageContent.from_bytes(data))
+        images.append(image_from_bytes(data))
     return images

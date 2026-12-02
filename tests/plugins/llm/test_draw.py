@@ -359,9 +359,9 @@ async def test_bad_output_does_not_retry_and_records_returned_usage(
     error,
 ):
     from src.plugins.llm.config import ModelConfig
+    from src.plugins.llm.drawing import ImageResponseError
     from src.plugins.llm.image_requirements import ImageRequirements
     from src.plugins.llm.image_service import format_image_failure, prepare_image
-    from src.plugins.llm.providers import ImageResponseError
 
     model = ModelConfig(
         name="painter",

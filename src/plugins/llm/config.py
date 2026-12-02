@@ -24,8 +24,24 @@ from pydantic import (
     model_validator,
 )
 
-from .providers import LEGACY_PROVIDER_NAMES, ProviderName
 from .quota import QuotaConfig
+
+
+class ProviderName(StrEnum):
+    """支持的大模型 API 协议。"""
+
+    OPENAI_CHAT_COMPLETIONS = "openai_chat_completions"
+    OPENAI_RESPONSES = "openai_responses"
+    ANTHROPIC_MESSAGES = "anthropic_messages"
+    OPENAI_IMAGES = "openai_images"
+
+
+LEGACY_PROVIDER_NAMES: dict[str, ProviderName] = {
+    "chat": ProviderName.OPENAI_CHAT_COMPLETIONS,
+    "responses": ProviderName.OPENAI_RESPONSES,
+    "anthropic": ProviderName.ANTHROPIC_MESSAGES,
+}
+"""当前版本临时兼容的旧 Provider 名称。"""
 
 
 class ModelCapability(StrEnum):

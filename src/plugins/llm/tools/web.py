@@ -19,7 +19,7 @@ from ddgs.exceptions import DDGSException, TimeoutException
 from nonebot.log import logger
 
 from ..config import plugin_config
-from ..providers import USER_AGENT
+from ..model_support import USER_AGENT
 from . import registry
 
 REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}

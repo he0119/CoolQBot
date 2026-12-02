@@ -12,21 +12,24 @@ from PIL import Image
 
 from .config import ModelCapability, ModelConfig, plugin_config
 from .data_source import get_image_model_candidates
-from .image_requirements import DEFAULT_SHORT_EDGE, HD_SIZE, SIZE_PATTERN, ImageRequirements
-from .providers import (
+from .drawing import (
     ImageCapabilities,
     ImageRequestOptions,
     ImageResponseError,
-    ProviderError,
     generate_images,
     get_image_capabilities,
     image_options_error,
 )
-from .providers.openai_image_limits import aligned_ratio_size
-from .schemas import ImageContent, ImageResult, Message
+from .drawing_options import is_image_format
+from .image_requirements import DEFAULT_SHORT_EDGE, HD_SIZE, SIZE_PATTERN, ImageRequirements
+from .model_support import ProviderError
+from .openai_image_limits import aligned_ratio_size
+from .schemas import ImageResult, format_usage
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from pydantic_ai.messages import BinaryImage, ModelMessage, ModelResponse
 
 
 def _size_at_short_edge(ratio: tuple[int, int], edge: int) -> str:
@@ -84,8 +87,8 @@ def _resolve_size(
         if capabilities.official_geometry:
             return aligned_ratio_size(ratio, edge, fit_hd=False)
         return _size_at_short_edge(ratio, edge)
-    format_sizes = model.image_sizes_by_format.get(output_format, set())
-    if len(format_sizes) == 1 and default_size not in format_sizes:
+    format_sizes = model.image_sizes_by_format.get(output_format) if is_image_format(output_format) else None
+    if format_sizes and len(format_sizes) == 1 and default_size not in format_sizes:
         return next(iter(format_sizes))
     return ""
 
@@ -93,7 +96,7 @@ def _resolve_size(
 def format_image_failure(error: Exception) -> str:
     text = f"绘图失败：{error}"
     if isinstance(error, ImageResponseError) and error.usage is not None:
-        text += f"\n生图用量：{error.usage.to_chinese()}"
+        text += f"\n生图用量：{format_usage(error.usage)}"
     return text
 
 
@@ -107,7 +110,7 @@ class ImageTask:
     expected_frames: int | None = None
     expected_ratio: tuple[int, int] | None = None
 
-    def verify(self, images: list[ImageContent]) -> str:
+    def verify(self, images: list[BinaryImage]) -> str:
         size = self.options.size
         if not (self.expected_format or size or self.expected_ratio):
             return ""
@@ -143,9 +146,9 @@ class ImageTask:
         prompt: str,
         *,
         session_affinity: str,
-        images: list[ImageContent] | None = None,
-        history: Sequence[Message] = (),
-    ) -> tuple[ImageResult, Message | None]:
+        images: list[BinaryImage] | None = None,
+        history: Sequence[ModelMessage] = (),
+    ) -> tuple[ImageResult, ModelResponse | None]:
         if not prompt.strip():
             raise ProviderError("请提供绘图描述")
         started_at = perf_counter()
@@ -160,7 +163,7 @@ class ImageTask:
             )
         except ImageResponseError as error:
             if error.usage is not None:
-                logger.info("LLM 图片请求返回不可交付结果（模型={}，{}）", self.model.name, error.usage.to_chinese())
+                logger.info("LLM 图片请求返回不可交付结果（模型={}，{}）", self.model.name, format_usage(error.usage))
             raise
         elapsed = perf_counter() - started_at
         try:

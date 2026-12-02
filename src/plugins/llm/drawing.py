@@ -1,8 +1,4 @@
-"""OpenAI Image API 客户端
-
-只给使用 `openai_images` 接口的生图模型用。这个接口不能对话，所以不继承对话用的 `Provider`，
-也不注册到对话接口表里。生成使用 `/images/generations`，官方接入可使用 `/images/edits` 上传参考图。
-"""
+"""绘图接口入口，支持独立 Images 生成和编辑，以及 Responses 内置生图。"""
 
 from __future__ import annotations
 
@@ -10,18 +6,8 @@ import base64
 import binascii
 from typing import TYPE_CHECKING, Any
 
-import httpx2
-from openai import APIConnectionError, APIResponseValidationError, APIStatusError, APITimeoutError, AsyncOpenAI
-from pydantic_ai import ImageGenerator
-from pydantic_ai.exceptions import ModelAPIError, ModelConnectionError, ModelTimeoutError, UnexpectedModelBehavior
-from pydantic_ai.images.openai import OpenAIImageGenerationModel, OpenAIImageGenerationSettings
-from pydantic_ai.models import check_allow_model_requests
-from pydantic_ai.providers.openai import OpenAIProvider
-
-from ..schemas import ImageContent, Usage
-from ._common import USER_AGENT, ImageResponseError, ProviderError
-from .base import _decode_json_response, raise_for_error
-from .image_options import (
+from .config import IMAGE_GENERATION_PROVIDERS, ModelCapability, ProviderName
+from .drawing_options import (
     ANIMATION_FIELDS,
     FRAME_COUNT_ERROR,
     GeneratedImages,
@@ -30,20 +16,36 @@ from .image_options import (
     configured_image_defaults,
     declared_options_error,
 )
+from .model_support import USER_AGENT, ImageResponseError, ProviderError, decode_json_response, raise_for_error
 from .openai_image_limits import (
     is_official_endpoint,
     supports_official_gif,
     supports_official_image_edits,
     uses_official_image_api,
 )
+from .schemas import image_from_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    import httpx2
     from pydantic_ai import ImageGenerationResult
+    from pydantic_ai.images.openai import OpenAIImageGenerationSettings
+    from pydantic_ai.messages import BinaryImage, ModelMessage
+    from pydantic_ai.usage import RequestUsage
 
-    from ..config import ModelConfig
-    from ..schemas import Message
+    from .config import ModelConfig
+
+__all__ = [
+    "GeneratedImages",
+    "ImageCapabilities",
+    "ImageRequestOptions",
+    "ImageResponseError",
+    "ImagesClient",
+    "generate_images",
+    "get_image_capabilities",
+    "image_options_error",
+]
 
 
 _EDIT_INPUTS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
@@ -67,16 +69,78 @@ _EDIT_FIELDS = frozenset(
 )
 
 
+_NO_IMAGE_CAPABILITIES = ImageCapabilities(
+    references=False,
+    continuation=False,
+    gif=False,
+    explicit_frames=False,
+    auto_size=False,
+    official_geometry=False,
+    defaults=ImageRequestOptions(),
+)
+
+
+def _image_model_error(model: ModelConfig) -> str:
+    if model.provider not in IMAGE_GENERATION_PROVIDERS:
+        return f"使用 {model.provider} 接口，暂不支持生图"
+    if ModelCapability.IMAGE_GENERATION not in model.capabilities:
+        return "未声明 image_generation 能力，不能生成图片"
+    if not model.base_url:
+        return "未配置 base_url，且未设置 LLM__BASE_URL"
+    return ""
+
+
+def get_image_capabilities(model: ModelConfig) -> ImageCapabilities:
+    """查询所选模型的绘图能力和默认参数。"""
+    if model.provider not in IMAGE_GENERATION_PROVIDERS or ModelCapability.IMAGE_GENERATION not in model.capabilities:
+        return _NO_IMAGE_CAPABILITIES
+    if model.provider == ProviderName.OPENAI_RESPONSES:
+        from .responses_model import responses_image_capabilities
+
+        return responses_image_capabilities(model)
+    return ImagesClient(model).image_capabilities()
+
+
+def image_options_error(model: ModelConfig, options: ImageRequestOptions) -> str:
+    """检查本轮覆盖与模型默认值合并后的参数，返回可读的错误原因。"""
+    if error := _image_model_error(model):
+        return error
+    if model.provider == ProviderName.OPENAI_RESPONSES:
+        from .responses_model import responses_image_options_error
+
+        return responses_image_options_error(model, options)
+    return ImagesClient(model).image_options_error(options)
+
+
+async def generate_images(
+    model: ModelConfig,
+    prompt: str,
+    *,
+    options: ImageRequestOptions = ImageRequestOptions(),
+    session_affinity: str = "",
+    images: list[BinaryImage] | None = None,
+    history: Sequence[ModelMessage] = (),
+) -> GeneratedImages:
+    """使用所选模型的绘图接口完成一次生成或编辑。"""
+    if error := _image_model_error(model):
+        raise ProviderError(f"生图模型 {model.name} {error}")
+    if model.provider == ProviderName.OPENAI_RESPONSES:
+        from .responses_model import generate_responses_images
+
+        return await generate_responses_images(
+            model, prompt, options=options, session_affinity=session_affinity, images=images, history=history
+        )
+    return await ImagesClient(model, session_affinity=session_affinity).generate_images(
+        prompt, options=options, images=images, history=history
+    )
+
+
 class ImagesClient:
     """OpenAI Image API 客户端。"""
 
     def __init__(self, config: ModelConfig, *, session_affinity: str = "") -> None:
         self.config = config
         self.session_affinity = session_affinity
-
-    @property
-    def endpoint(self) -> str:
-        return f"{self.config.base_url.rstrip('/')}/images/generations"
 
     def build_headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
@@ -152,8 +216,8 @@ class ImagesClient:
         prompt: str,
         *,
         options: ImageRequestOptions,
-        images: list[ImageContent] | None = None,
-        history: Sequence[Message] = (),
+        images: list[BinaryImage] | None = None,
+        history: Sequence[ModelMessage] = (),
     ) -> GeneratedImages:
         if history:
             raise ProviderError("此生图模型不支持多轮续画，请回复具体图片改图")
@@ -169,7 +233,7 @@ class ImagesClient:
         return await self._request_images(prompt, payload)
 
     async def edit(
-        self, prompt: str, references: Sequence[ImageContent], *, options: ImageRequestOptions = ImageRequestOptions()
+        self, prompt: str, references: Sequence[BinaryImage], *, options: ImageRequestOptions = ImageRequestOptions()
     ) -> GeneratedImages:
         """以多部分表单上传本轮参考图及官方改图参数。"""
         if not self.image_capabilities().references:
@@ -179,18 +243,18 @@ class ImagesClient:
             raise ProviderError("官方改图请求须包含 1 至 16 张参考图")
         files = []
         for index, reference in enumerate(references, 1):
-            extension = _EDIT_INPUTS.get(reference.mimetype)
+            extension = _EDIT_INPUTS.get(reference.media_type)
             if not extension:
                 raise ProviderError(f"第 {index} 张参考图格式不受支持；请使用 PNG、JPEG 或 WebP 静态图片")
             if len(reference.data) >= 50_000_000:
                 raise ProviderError(f"第 {index} 张参考图须小于 50 MB")
-            files.append((f"reference-{index}.{extension}", reference.data, reference.mimetype))
+            files.append((f"reference-{index}.{extension}", reference.data, reference.media_type))
         form = {key: value for key, value in parameters.items() if key in _EDIT_FIELDS and value is not None}
         return await self._request_images(prompt, form, files=files)
 
     def _native_settings(self, parameters: dict[str, Any]) -> OpenAIImageGenerationSettings:
         remaining = parameters.copy()
-        settings = OpenAIImageGenerationSettings(extra_body=remaining)
+        settings: OpenAIImageGenerationSettings = {"extra_body": remaining}
         size = remaining.get("size")
         if isinstance(size, str):
             remaining.pop("size")
@@ -213,6 +277,19 @@ class ImagesClient:
     async def _request_images(
         self, prompt: str, parameters: dict[str, Any], *, files: list[tuple[str, bytes, str]] | None = None
     ) -> GeneratedImages:
+        import httpx2
+        from openai import APIConnectionError, APIResponseValidationError, APIStatusError, APITimeoutError, AsyncOpenAI
+        from pydantic_ai import ImageGenerator
+        from pydantic_ai.exceptions import (
+            ModelAPIError,
+            ModelConnectionError,
+            ModelTimeoutError,
+            UnexpectedModelBehavior,
+        )
+        from pydantic_ai.images.openai import OpenAIImageGenerationModel
+        from pydantic_ai.models import check_allow_model_requests
+        from pydantic_ai.providers.openai import OpenAIProvider
+
         check_allow_model_requests()
         # 框架不识别 GIF，不支持 DALL·E，并且改图的 multipart 文件名不可配置。
         native = (
@@ -287,13 +364,13 @@ class ImagesClient:
             return self._parse_images(data)
         usage = self._parse_usage(data.get("usage"))
         try:
-            output = [ImageContent.from_bytes(image.content.data) for image in result.images]
+            output = [image_from_bytes(image.content.data) for image in result.images]
         except ValueError as e:
             raise ImageResponseError("生成图片的数据无效或格式不受支持", usage) from e
         return GeneratedImages(images=output, usage=usage)
 
     def _read_response(self, response: httpx2.Response) -> dict[str, Any]:
-        data = _decode_json_response(response)
+        data = decode_json_response(response)
         try:
             raise_for_error(data, response.status_code)
         except ProviderError as error:
@@ -307,23 +384,25 @@ class ImagesClient:
         items = data.get("data")
         if not isinstance(items, list) or not items:
             raise ImageResponseError("图片接口没有返回图片数据", usage)
-        images: list[ImageContent] = []
+        images: list[BinaryImage] = []
         for item in items:
             encoded = item.get("b64_json") if isinstance(item, dict) else None
             if not encoded:
                 raise ImageResponseError("图片接口没有返回 base64 数据", usage)
             try:
                 raw = base64.b64decode(encoded, validate=True)
-                images.append(ImageContent.from_bytes(raw))
+                images.append(image_from_bytes(raw))
             except (binascii.Error, TypeError, ValueError) as e:
                 raise ImageResponseError("生成图片的数据无效或格式不受支持", usage) from e
         return GeneratedImages(images=images, usage=usage)
 
     @staticmethod
-    def _parse_usage(raw: object) -> Usage | None:
+    def _parse_usage(raw: object) -> RequestUsage | None:
         if not isinstance(raw, dict) or not raw.keys() & {"input_tokens", "output_tokens"}:
             return None
-        return Usage(
+        from pydantic_ai.usage import RequestUsage
+
+        return RequestUsage(
             input_tokens=int(raw.get("input_tokens") or 0),
             output_tokens=int(raw.get("output_tokens") or 0),
         )

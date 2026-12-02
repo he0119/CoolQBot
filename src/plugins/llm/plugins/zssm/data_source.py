@@ -14,13 +14,16 @@ from nonebot_plugin_alconna import image_fetch
 
 from ...config import ModelCapability, plugin_config
 from ...reply import split_content
-from ...schemas import Completion, ImageContent
+from ...schemas import image_from_bytes
 from ...tools.web import ResourceContent, ResourceError, read_resource, resource_log_target
 
 if TYPE_CHECKING:
     from nonebot.adapters import Bot, Event
     from nonebot.typing import T_State
     from nonebot_plugin_alconna.uniseg import Image
+    from pydantic_ai.messages import BinaryImage
+
+    from ...schemas import Completion
 
 URL_PATTERN = re.compile(r"https?://[^\s<>\"'，。；：！？、（）【】《》「」『』]+", re.IGNORECASE)
 TRAILING_URL_PUNCTUATION = ".,;:!?，。；：！？、)]}）】》」』"
@@ -110,14 +113,14 @@ async def fetch_images(
     event: Event,
     bot: Bot,
     state: T_State,
-) -> list[ImageContent]:
+) -> list[BinaryImage]:
     """通过 Alconna 的跨适配器下载器获取图片。"""
     if len(images) > plugin_config.zssm_max_images:
         raise ValueError(f"图片数量超过限制，最多 {plugin_config.zssm_max_images} 张")
 
     if images:
         logger.info("开始读取 {} 张图片", len(images))
-    contents: list[ImageContent] = []
+    contents: list[BinaryImage] = []
     for image in images:
         data = await image_fetch(event, bot, state, image)
         if not data:
@@ -125,13 +128,13 @@ async def fetch_images(
         if len(data) > plugin_config.zssm_max_image_bytes:
             limit = plugin_config.zssm_max_image_bytes / 1024 / 1024
             raise ValueError(f"图片超过 {limit:g} MiB 限制")
-        contents.append(ImageContent.from_bytes(data))
+        contents.append(image_from_bytes(data))
     if contents:
         logger.info("已读取 {} 张图片，共 {} 字节", len(contents), sum(len(item.data) for item in contents))
     return contents
 
 
-async def describe_images(model_name: str, images: list[ImageContent]) -> tuple[str, Completion]:
+async def describe_images(model_name: str, images: list[BinaryImage]) -> tuple[str, Completion]:
     """使用统一 LLM Provider 调用专用视觉模型描述图片。"""
     if ModelCapability.VISION not in plugin_config.get_model(model_name).capabilities:
         raise ValueError(f"视觉模型 {model_name} 未声明 vision 能力")

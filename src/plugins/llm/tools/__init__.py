@@ -32,13 +32,10 @@ from typing import TYPE_CHECKING, Annotated, Any, get_type_hints
 from nonebot.log import logger
 from pydantic import BeforeValidator, Field
 
-from ..schemas import ImageContent, ToolParam
-
 if TYPE_CHECKING:
     from pydantic_ai import Tool
+    from pydantic_ai.messages import BinaryImage
     from pydantic_ai.toolsets import AbstractToolset
-
-    from ..schemas import ToolCall
 
 
 @dataclass(frozen=True)
@@ -55,7 +52,7 @@ class ToolResult:
 
     text: str
     """交回模型的文本结果"""
-    images: list[ImageContent] = field(default_factory=list)
+    images: list["BinaryImage"] = field(default_factory=list)
     """生成后直接发送给用户的图片"""
 
 
@@ -84,9 +81,6 @@ class ToolRegistry:
     def __init__(self) -> None:
         self._registry: dict[str, _RegisteredTool] = {}
 
-    def __len__(self) -> int:
-        return len(self._registry)
-
     def register(
         self,
         name: str,
@@ -109,22 +103,6 @@ class ToolRegistry:
         """已注册的全部工具名"""
         return list(self._registry)
 
-    def to_params(self, names: Collection[str] | None = None) -> list[ToolParam]:
-        """转换为与格式无关的工具定义列表；传入 names 时只保留这些工具"""
-        params = []
-        for name, info in self._registry.items():
-            if names is not None and name not in names:
-                continue
-            definition = info.tool.tool_def
-            params.append(
-                ToolParam(
-                    name=name,
-                    description=definition.description or "",
-                    parameters=_model_parameters(definition.parameters_json_schema),
-                )
-            )
-        return params
-
     def toolset(self, names: Collection[str]) -> "AbstractToolset[ToolContext]":
         """为本轮对话提供授权的工具，由 Agent 调用并注入运行上下文。"""
         from pydantic_ai import FunctionToolset, RunContext, Tool, ToolReturn
@@ -137,7 +115,7 @@ class ToolRegistry:
             def prepare(_ctx: RunContext[ToolContext], tool: ToolDefinition) -> ToolDefinition:
                 return replace(tool, parameters_json_schema=parameters)
 
-            # 框架接收参数对象，再用现有校验器校验各字段，保留中文错误结果。
+            # 框架检查参数是否为对象。字段交给 Pydantic 校验，出错时返回中文结果。
             async def run(ctx: RunContext[ToolContext], /, **arguments: Any) -> str | ToolReturn[str]:
                 result = await self._execute(info, arguments, ctx.deps)
                 if isinstance(result, ToolResult):
@@ -147,17 +125,6 @@ class ToolRegistry:
             return Tool(run, name=definition.name, description=definition.description, prepare=prepare)
 
         return FunctionToolset([as_tool(info) for name, info in self._registry.items() if name in names])
-
-    async def execute(self, call: "ToolCall", context: ToolContext | None = None) -> str | ToolResult:
-        """执行一次工具调用，返回交回模型的结果
-
-        执行失败时返回错误描述而非抛出异常，让模型有机会自行调整。
-        """
-        info = self._registry.get(call.name)
-        if not info:
-            logger.warning("LLM 请求了未注册的工具")
-            return f"错误：未注册的工具 {call.name}"
-        return await self._execute(info, call.arguments, context)
 
     @staticmethod
     async def _execute(

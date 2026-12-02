@@ -20,15 +20,14 @@ WEB_TOOL = {"type": "web_search"}
 
 @pytest.mark.parametrize("model_id", ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare-2026-09-08"])
 async def test_official_static_model_edits_references(app, respx_mock, model_id):
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import (
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import (
         ImageRequestOptions,
-        ProviderName,
         generate_images,
         get_image_capabilities,
         image_options_error,
     )
-    from src.plugins.llm.schemas import ImageContent
+    from src.plugins.llm.schemas import image_from_bytes
 
     extra_body = {
         "size": "1024x1024",
@@ -71,7 +70,7 @@ async def test_official_static_model_edits_references(app, respx_mock, model_id)
         "改成红色",
         options=ImageRequestOptions("png", "1536x1024"),
         session_affinity="image-session",
-        images=[ImageContent.from_bytes(PNG), ImageContent.from_bytes(JPEG)],
+        images=[image_from_bytes(PNG), image_from_bytes(JPEG)],
     )
 
     request = route.calls.last.request
@@ -110,14 +109,9 @@ async def test_official_static_model_edits_references(app, respx_mock, model_id)
     ],
 )
 async def test_official_gif_rejects_invalid_configured_defaults(app, respx_mock, extra, error):
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import (
-        ImageRequestOptions,
-        ProviderError,
-        ProviderName,
-        generate_images,
-        image_options_error,
-    )
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import ImageRequestOptions, generate_images, image_options_error
+    from src.plugins.llm.model_support import ProviderError
 
     model = ModelConfig(
         name="animation",
@@ -134,8 +128,8 @@ async def test_official_gif_rejects_invalid_configured_defaults(app, respx_mock,
 
 
 async def test_official_gif_overrides_only_requested_fields(app, respx_mock):
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ImageRequestOptions, ProviderName, generate_images, get_image_capabilities
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import ImageRequestOptions, generate_images, get_image_capabilities
 
     extra_body = {
         "size": "320x320",
@@ -164,7 +158,7 @@ async def test_official_gif_overrides_only_requested_fields(app, respx_mock):
         model, "做一张动图", options=ImageRequestOptions(output_format="gif", frame_count=12)
     )
 
-    assert [(image.data, image.mimetype) for image in result.images] == [(GIF, "image/gif")]
+    assert [(image.data, image.media_type) for image in result.images] == [(GIF, "image/gif")]
     assert json.loads(route.calls.last.request.content) == {
         **extra_body,
         "model": model.model,
@@ -175,16 +169,15 @@ async def test_official_gif_overrides_only_requested_fields(app, respx_mock):
 
 
 async def test_gateway_keeps_declared_gif_and_private_fields(app, respx_mock):
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import (
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import (
         ImageRequestOptions,
-        ProviderError,
-        ProviderName,
         generate_images,
         get_image_capabilities,
         image_options_error,
     )
-    from src.plugins.llm.schemas import ImageContent
+    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.schemas import image_from_bytes
 
     extra_body = {"size": "auto", "frame_count": 5, "vendor_settings": {"fast": True}}
     model = ModelConfig(
@@ -204,7 +197,7 @@ async def test_gateway_keeps_declared_gif_and_private_fields(app, respx_mock):
     assert "未声明支持 320x320" in image_options_error(model, ImageRequestOptions("gif", "320x320"))
     assert "仅支持官方" in image_options_error(model, ImageRequestOptions("gif", "500x300", 8))
     with pytest.raises(ProviderError, match="不能使用参考图"):
-        await generate_images(model, "改色", images=[ImageContent.from_bytes(PNG)])
+        await generate_images(model, "改色", images=[image_from_bytes(PNG)])
     assert not respx_mock.calls
     route = respx_mock.post(f"{GATEWAY_URL}/images/generations").mock(
         return_value=httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(GIF).decode()}]})
@@ -226,10 +219,10 @@ async def test_gateway_keeps_declared_gif_and_private_fields(app, respx_mock):
 async def test_images_uses_native_model_for_static_generation(app, respx_mock, mocker, reported):
     from pydantic_ai import ImageGenerationResult
     from pydantic_ai.images.openai import OpenAIImageGenerationModel
+    from pydantic_ai.usage import RequestUsage
 
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ImageRequestOptions, ProviderName, generate_images
-    from src.plugins.llm.schemas import Usage
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import ImageRequestOptions, generate_images
 
     model = ModelConfig(
         name="painter",
@@ -263,13 +256,13 @@ async def test_images_uses_native_model_for_static_generation(app, respx_mock, m
         "output_format": "jpeg",
         "size": "1536x864",
     }
-    assert [(image.data, image.mimetype) for image in result.images] == [(PNG, "image/png")]
-    assert result.usage == (Usage(input_tokens=0, output_tokens=0) if reported else None)
+    assert [(image.data, image.media_type) for image in result.images] == [(PNG, "image/png")]
+    assert result.usage == (RequestUsage(input_tokens=0, output_tokens=0) if reported else None)
 
 
 async def test_images_keeps_unexpected_gif_from_the_same_response(app, respx_mock):
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ProviderName, generate_images
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import generate_images
 
     model = ModelConfig(name="painter", model="gpt-image-2", provider=ProviderName.OPENAI_IMAGES, base_url=OFFICIAL_URL)
     route = respx_mock.post(f"{OFFICIAL_URL}/images/generations").respond(
@@ -279,15 +272,16 @@ async def test_images_keeps_unexpected_gif_from_the_same_response(app, respx_moc
     result = await generate_images(model, "画山")
 
     assert route.call_count == 1
-    assert [(image.data, image.mimetype) for image in result.images] == [(GIF, "image/gif")]
+    assert [(image.data, image.media_type) for image in result.images] == [(GIF, "image/gif")]
 
 
 @pytest.mark.parametrize("api_key", ["", "configured-key"])
 async def test_images_keeps_configured_request_and_zero_usage(app, respx_mock, mocker, monkeypatch, api_key):
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ProviderName, generate_images
-    from src.plugins.llm.providers.base import USER_AGENT
-    from src.plugins.llm.schemas import Usage
+    from pydantic_ai.usage import RequestUsage
+
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import generate_images
+    from src.plugins.llm.model_support import USER_AGENT
 
     monkeypatch.setenv("OPENAI_API_KEY", "environment-key")
     monkeypatch.setenv("OPENAI_ORG_ID", "environment-org")
@@ -332,8 +326,8 @@ async def test_images_keeps_configured_request_and_zero_usage(app, respx_mock, m
         "output_format": "jpeg",
         "output_compression": 0,
     }
-    assert [(image.data, image.mimetype) for image in result.images] == [(PNG, "image/png")]
-    assert result.usage == Usage(input_tokens=0, output_tokens=0)
+    assert [(image.data, image.media_type) for image in result.images] == [(PNG, "image/png")]
+    assert result.usage == RequestUsage(input_tokens=0, output_tokens=0)
 
 
 @pytest.mark.parametrize(
@@ -349,8 +343,9 @@ async def test_images_keeps_configured_request_and_zero_usage(app, respx_mock, m
     ],
 )
 async def test_images_preserves_service_errors_without_retrying(app, respx_mock, status, body, message):
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ProviderError, ProviderName, generate_images
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import generate_images
+    from src.plugins.llm.model_support import ProviderError
 
     model = ModelConfig(name="painter", provider=ProviderName.OPENAI_IMAGES, base_url=GATEWAY_URL)
     route = respx_mock.post(f"{GATEWAY_URL}/images/generations").mock(return_value=httpx.Response(status, **body))
@@ -365,10 +360,10 @@ async def test_images_preserves_service_errors_without_retrying(app, respx_mock,
 @pytest.mark.parametrize("wrap_error", [False, True])
 async def test_images_preserves_reported_usage_when_service_reports_an_error(app, respx_mock, monkeypatch, wrap_error):
     from openai import APIConnectionError
+    from pydantic_ai.usage import RequestUsage
 
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ImageResponseError, ProviderName, generate_images
-    from src.plugins.llm.schemas import Usage
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import ImageResponseError, generate_images
 
     if wrap_error:
         send = httpx2.AsyncClient.send
@@ -390,16 +385,17 @@ async def test_images_preserves_reported_usage_when_service_reports_an_error(app
         await generate_images(model, "画山")
 
     assert route.call_count == 1
-    assert error.value.usage == Usage(input_tokens=3, output_tokens=0)
+    assert error.value.usage == RequestUsage(input_tokens=3, output_tokens=0)
 
 
 @pytest.mark.parametrize(
     ("usage", "reported"), [(None, False), ({"total_tokens": 0}, False), ({"output_tokens": 0}, True)]
 )
 async def test_images_keeps_reported_usage_when_no_image_is_deliverable(app, respx_mock, usage, reported):
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ImageResponseError, ProviderName, generate_images
-    from src.plugins.llm.schemas import Usage
+    from pydantic_ai.usage import RequestUsage
+
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import ImageResponseError, generate_images
 
     model = ModelConfig(name="painter", provider=ProviderName.OPENAI_IMAGES, base_url=GATEWAY_URL)
     data = {"data": [{"b64_json": "@@@"}]}
@@ -410,13 +406,14 @@ async def test_images_keeps_reported_usage_when_no_image_is_deliverable(app, res
     with pytest.raises(ImageResponseError, match="数据无效") as error:
         await generate_images(model, "画山")
 
-    assert error.value.usage == (Usage(input_tokens=0, output_tokens=0) if reported else None)
+    assert error.value.usage == (RequestUsage(input_tokens=0, output_tokens=0) if reported else None)
 
 
 async def test_images_rejects_invalid_base64_in_native_response_and_keeps_usage(app, respx_mock):
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ImageResponseError, ProviderName, generate_images
-    from src.plugins.llm.schemas import Usage
+    from pydantic_ai.usage import RequestUsage
+
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import ImageResponseError, generate_images
 
     model = ModelConfig(name="painter", model="gpt-image-2", provider=ProviderName.OPENAI_IMAGES, base_url=OFFICIAL_URL)
     encoded = f"{ENCODED_PNG[:4]}!{ENCODED_PNG[4:]}"
@@ -438,16 +435,18 @@ async def test_images_rejects_invalid_base64_in_native_response_and_keeps_usage(
         await generate_images(model, "画山")
 
     assert route.call_count == 1
-    assert error.value.usage == Usage(input_tokens=3, output_tokens=5)
+    assert error.value.usage == RequestUsage(input_tokens=3, output_tokens=5)
 
 
 @pytest.mark.parametrize(("background", "tool_background"), [(True, "transparent"), ("opaque", "opaque")])
 async def test_responses_drawing_builds_native_image_tool_and_preserves_usage(
     app, respx_mock, background, tool_background
 ):
+    from pydantic_ai.messages import ModelRequest, ModelResponse, UserPromptPart
+
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ImageRequestOptions, generate_images, get_image_capabilities
-    from src.plugins.llm.schemas import ImageContent, Message
+    from src.plugins.llm.drawing import ImageRequestOptions, generate_images, get_image_capabilities
+    from src.plugins.llm.schemas import image_from_bytes
 
     image_options = {
         "model": "gpt-image-2.5-sunburst",
@@ -486,22 +485,27 @@ async def test_responses_drawing_builds_native_image_tool_and_preserves_usage(
     prior_image = {"type": "image_generation_call", "id": "ig_1", "result": ENCODED_PNG}
     new_image = {**prior_image, "id": "ig_2"}
     route = respx_mock.post(f"{OFFICIAL_URL}/responses").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "status": "completed",
-                "output": [{"type": "web_search_call", "id": "ws_1"}, new_image],
-                "usage": {"input_tokens": 8, "output_tokens": 11, "input_tokens_details": {"cached_tokens": 2}},
-            },
-        )
+        side_effect=[
+            httpx.Response(200, json={"status": "completed", "output": [prior_image]}),
+            httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "output": [{"type": "web_search_call", "id": "ws_1"}, new_image],
+                    "usage": {"input_tokens": 8, "output_tokens": 11, "input_tokens_details": {"cached_tokens": 2}},
+                },
+            ),
+        ]
     )
 
+    prior = await generate_images(model, "画山")
+    assert isinstance(prior.continuation, ModelResponse)
     result = await generate_images(
         model,
         "换色",
         options=ImageRequestOptions("png", "1536x864"),
-        images=[ImageContent.from_bytes(PNG)],
-        history=(Message.user("画山"), Message.assistant(provider_data={"responses_output": [prior_image]})),
+        images=[image_from_bytes(PNG)],
+        history=(ModelRequest([UserPromptPart("画山")]), prior.continuation),
     )
 
     payload = json.loads(route.calls.last.request.content)
@@ -528,8 +532,9 @@ async def test_responses_drawing_builds_native_image_tool_and_preserves_usage(
     assert not {"quality", "output_format", "frame_duration_ms"} & payload.keys()
     assert payload["input"][1] == prior_image
     assert [item["type"] for item in payload["input"][2]["content"]] == ["input_text", "input_image"]
-    assert result.continuation is not None
-    assert result.continuation.provider_data == {"responses_output": [new_image]}
+    assert isinstance(result.continuation, ModelResponse)
+    assert result.continuation.provider_details is not None
+    assert result.continuation.provider_details["image_records"] == [new_image]
     assert result.usage is not None
     assert result.usage.cache_read_tokens == 2
     assert model.extra_body == original
@@ -553,9 +558,12 @@ async def test_responses_drawing_builds_native_image_tool_and_preserves_usage(
 async def test_prepare_chat_model_removes_only_image_settings(
     app, respx_mock, other_tools, choice, expected, background
 ):
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+    from pydantic_ai.models import ModelRequestParameters
+
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ResponsesProvider, prepare_chat_model
-    from src.plugins.llm.schemas import Message
+    from src.plugins.llm.model import open_model
+    from src.plugins.llm.responses_model import prepare_responses_chat_model
 
     model = ModelConfig(
         name="assistant",
@@ -573,17 +581,18 @@ async def test_prepare_chat_model_removes_only_image_settings(
     )
     before = deepcopy(model.extra_body)
 
-    prepared = prepare_chat_model(model)
     route = respx_mock.post(f"{GATEWAY_URL}/responses").mock(
         return_value=httpx.Response(200, json={"status": "completed", "output": []})
     )
-    await ResponsesProvider(prepared).chat([Message.user("你好")])
+    async with open_model(model) as opened:
+        await opened.request([ModelRequest([UserPromptPart("你好")])], None, ModelRequestParameters())
     payload = json.loads(route.calls.last.request.content)
 
     assert payload.get("tools", []) == other_tools
     assert payload.get("tool_choice") == expected
     assert payload.get("background") is (background if isinstance(background, bool) else None)
     assert not {"output_format", "size", "frame_count"} & payload.keys()
+    prepared = prepare_responses_chat_model(model)
     prepared.extra_body["reasoning"]["effort"] = "high"
     assert model.extra_body == before
 
@@ -591,7 +600,7 @@ async def test_prepare_chat_model_removes_only_image_settings(
 @pytest.mark.parametrize("output", [[], [{"type": "image_generation_call", "result": "@@@"}]])
 async def test_responses_preserves_reported_usage_for_undeliverable_images(app, respx_mock, output):
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ImageResponseError, generate_images
+    from src.plugins.llm.drawing import ImageResponseError, generate_images
 
     model = ModelConfig(
         name="assistant", provider="openai_responses", base_url=GATEWAY_URL, capabilities={"image_generation"}
@@ -611,8 +620,10 @@ async def test_responses_preserves_reported_usage_for_undeliverable_images(app, 
 
 @pytest.mark.parametrize("result", [ENCODED_PNG, "ab!"])
 async def test_responses_streamed_drawing_keeps_image_record_and_usage(app, respx_mock, result):
+    from pydantic_ai.messages import ModelResponse
+
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ImageResponseError, generate_images
+    from src.plugins.llm.drawing import ImageResponseError, generate_images
 
     model = ModelConfig(
         name="assistant",
@@ -639,7 +650,8 @@ async def test_responses_streamed_drawing_keeps_image_record_and_usage(app, resp
 
     drawn = await generate_images(model, "画山")
     assert drawn.images[0].data == PNG
-    assert drawn.continuation is not None
-    assert drawn.continuation.provider_data == {"responses_output": [record]}
+    assert isinstance(drawn.continuation, ModelResponse)
+    assert drawn.continuation.provider_details is not None
+    assert drawn.continuation.provider_details["image_records"] == [record]
     assert drawn.usage is not None
     assert drawn.usage.output_tokens == 5

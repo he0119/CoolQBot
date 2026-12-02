@@ -9,11 +9,13 @@ from nonebot.log import logger
 
 from ..image_requirements import ImageRequirements
 from ..image_service import select_image_task
-from ..providers import ProviderError
+from ..model_support import ProviderError
 from . import ToolContext, ToolResult, registry
 
 if TYPE_CHECKING:
-    from ..schemas import ImageContent, ImageResult
+    from pydantic_ai.messages import BinaryImage
+
+    from ..schemas import ImageResult
 
 IMAGE_TOOL_NAME = "generate_image"
 
@@ -29,7 +31,7 @@ class ImageToolTurn:
     session_id: str
     session_affinity: str
     options: ImageToolOptions
-    attachments: list[ImageContent] | None = None
+    attachments: list[BinaryImage] | None = None
     attempted: bool = False
     result: ImageResult | None = None
     error: ProviderError | None = None

@@ -12,11 +12,13 @@ from textwrap import dedent
 from typing import TYPE_CHECKING
 
 import httpx
+import httpx2
 import pytest
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import BinaryContent, FilePart, ModelRequest, SystemPromptPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 
 from tests.plugins.llm.test_providers import (
@@ -48,6 +50,7 @@ def test_plugin_startup_defers_model_packages():
     """命令注册不导入模型包，首次选模型只加载对应的实现。"""
     script = dedent(
         """
+        import asyncio
         import sys
 
         import nonebot
@@ -58,11 +61,20 @@ def test_plugin_startup_defers_model_packages():
         assert nonebot.load_plugin("src.plugins.llm")
         assert {"pydantic_ai", "openai", "anthropic"}.isdisjoint(sys.modules)
 
-        from src.plugins.llm.providers import get_provider
+        from src.plugins.llm.config import ModelConfig
+        from src.plugins.llm.model import open_model
 
-        assert get_provider("openai_chat_completions").__name__ == "ChatProvider"
-        assert "src.plugins.llm.providers.anthropic" not in sys.modules
-        assert "src.plugins.llm.providers.images" not in sys.modules
+        async def run():
+            config = ModelConfig(
+                name="test-model", provider="openai_chat_completions",
+                base_url="https://api.example.com", api_key="sk-test",
+            )
+            async with open_model(config) as model:
+                assert model.model_name == "test-model"
+                assert {"pydantic_ai.models.openai", "openai"} <= sys.modules.keys()
+                assert {"pydantic_ai.models.anthropic", "anthropic"}.isdisjoint(sys.modules)
+
+        asyncio.run(run())
         """
     )
     result = subprocess.run(
@@ -94,14 +106,15 @@ class _PauseBeforeStreamCloses(httpx.AsyncByteStream):
 
 def _close_with_text(ctx: RunContext[None], request: ModelRequestContext) -> ModelRequestContext:
     if ctx.usage.requests:
-        request.model_settings = {**(request.model_settings or {}), "tool_choice": "none"}
-        request.messages.append(ModelRequest([UserPromptPart("请总结")]))
+        request.model_settings = ModelSettings(**(request.model_settings or {}))
+        request.model_settings["tool_choice"] = "none"
+        ctx.enqueue("请总结")
     return request
 
 
 @pytest.mark.parametrize("protocol", [OPENAI_CHAT_COMPLETIONS, OPENAI_RESPONSES, ANTHROPIC_MESSAGES])
 async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: MockerFixture, protocol: str):
-    from src.plugins.llm.providers import get_provider
+    from src.plugins.llm.model import open_model
 
     arguments = '{"city":"成都"}'
     if protocol == OPENAI_CHAT_COMPLETIONS:
@@ -143,10 +156,8 @@ async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: 
     route = respx_mock.post(f"https://api.example.com{path}").mock(
         side_effect=[httpx.Response(200, json=first), httpx.Response(200, json=final)]
     )
-    provider = get_provider(protocol)(
-        make_config(protocol, extra_body=extra, max_tokens=150), session_affinity="session"
-    )
-    create_model = mocker.spy(provider, "create_model")
+    config = make_config(protocol, extra_body=extra, max_tokens=150)
+    create_client = mocker.spy(httpx2.AsyncClient, "__init__")
     cities = []
 
     def get_weather(city: str) -> str:
@@ -154,7 +165,7 @@ async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: 
         cities.append(city)
         return "晴"
 
-    async with provider.open_model() as model:
+    async with open_model(config, session_affinity="session") as model:
         agent = Agent(
             model,
             system_prompt=_PROMPTS,
@@ -165,8 +176,8 @@ async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: 
             ["天气怎么样", BinaryContent(_PNG, media_type="image/png")],
             usage_limits=UsageLimits(request_limit=2, tool_calls_limit=1),
         )
-        create_model.assert_called_once()
-        client = create_model.call_args.args[0]
+        create_client.assert_called_once()
+        client = create_client.call_args.args[0]
         assert not client.is_closed
     assert client.is_closed
     assert cities == ["成都"]
@@ -213,7 +224,9 @@ async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: 
 
 
 async def test_responses_model_consumes_each_terminal_snapshot(app: App, respx_mock: MockRouter):
-    from src.plugins.llm.providers import ProviderError, ResponsesProvider
+    from src.plugins.llm.model import open_model, response_completion
+    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.responses_model import responses_images
 
     record = {
         "type": "image_generation_call",
@@ -237,9 +250,9 @@ async def test_responses_model_consumes_each_terminal_snapshot(app: App, respx_m
     route = respx_mock.post("https://api.example.com/responses").mock(
         side_effect=[first, responses_stream(start, delta)]
     )
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES, stream=True))
+    config = make_config(OPENAI_RESPONSES, stream=True)
     messages: list[ModelMessage] = [ModelRequest([SystemPromptPart("系统提示"), UserPromptPart("你好")])]
-    async with provider.open_model() as model:
+    async with open_model(config) as model:
         params = ModelRequestParameters()
         async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
             complete_request = tasks.create_task(model.request(messages, None, params))
@@ -256,10 +269,13 @@ async def test_responses_model_consumes_each_terminal_snapshot(app: App, respx_m
     assert response.provider_details is not None
     assert response.provider_details["image_records"] == [record]
     for _ in range(2):
-        completion = provider.completion(response)
+        completion = response_completion(response)
+        images = responses_images(response)
         assert completion.content == "整段"
-        assert completion.usage_reported
         assert completion.usage.total_tokens == 0
         assert completion.images[0].data == _PNG
-        assert completion.message.provider_data["responses_output"] == [record]
-        assert completion.message.model_response is response
+        assert images.usage is not None
+        assert images.usage.total_tokens == 0
+        assert images.continuation is not None
+        assert images.continuation.provider_details is not None
+        assert images.continuation.provider_details["image_records"] == [record]

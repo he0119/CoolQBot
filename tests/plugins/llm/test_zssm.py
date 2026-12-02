@@ -387,8 +387,8 @@ async def test_zssm_render_option_sends_markdown_image(
 
 async def test_zssm_logs_provider_failure_as_warning(app: App, zssm_model, mocker, respx_mock: MockRouter):
     """模型服务报错时记录阶段和详情，但不输出异常堆栈。"""
+    from src.plugins.llm.model_support import ProviderError
     from src.plugins.llm.plugins.zssm import zssm_cmd
-    from src.plugins.llm.providers import ProviderError
 
     detail = "模型服务暂时无法处理请求"
     route = respx_mock.post("https://api.example.com/chat/completions").respond(
@@ -546,7 +546,7 @@ async def test_fetch_images_uses_multimodal_input(app: App, mocker):
 
     assert len(contents) == 1
     assert contents[0].data == png
-    assert contents[0].mimetype == "image/png"
+    assert contents[0].media_type == "image/png"
     assert log_info.call_count == 2
 
     mocker.patch.object(plugin_config, "zssm_max_images", 1)
@@ -558,7 +558,7 @@ async def test_fetch_images_uses_multimodal_input(app: App, mocker):
 async def test_vision_model_describes_images(app: App, respx_mock: MockRouter, zssm_model):
     """文本解释模型可复用模型列表中的独立视觉模型。"""
     from src.plugins.llm.plugins.zssm.data_source import describe_images
-    from src.plugins.llm.schemas import ImageContent
+    from src.plugins.llm.schemas import image_from_bytes
 
     model, _ = zssm_model
     model.capabilities.add("vision")
@@ -578,7 +578,7 @@ async def test_vision_model_describes_images(app: App, respx_mock: MockRouter, z
             },
         )
     )
-    image = ImageContent.from_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
 
     description, completion = await describe_images("test-model", [image])
 
@@ -591,7 +591,7 @@ async def test_vision_model_describes_images(app: App, respx_mock: MockRouter, z
     assert payload["messages"][1]["content"][0]["type"] == "text"
     picture = payload["messages"][1]["content"][1]
     assert picture["type"] == "image_url"
-    assert picture["image_url"]["url"] == image.to_data_uri()
+    assert picture["image_url"]["url"] == image.data_uri
 
 
 def test_model_capability_selects_single_or_two_stage_vision(app: App, mocker):

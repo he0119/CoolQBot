@@ -1,6 +1,7 @@
 """直接绘图命令和同一生图模型的多轮会话。"""
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from arclet.alconna import AllParam, store_true
@@ -30,10 +31,12 @@ from .config import plugin_config
 from .content import extract_dialogue_content, extract_follow_up, fetch_message_images
 from .image_requirements import HD_SIZE, ImageRequirements
 from .image_service import ImageTask, format_image_failure, prepare_image, select_image_task
-from .providers import ProviderError
+from .model_support import ProviderError
 from .reply import send_image_result, send_reaction
 from .rules import NON_PRIVATE_RULE
-from .schemas import ImageContent, Message
+
+if TYPE_CHECKING:
+    from pydantic_ai.messages import BinaryImage, ModelRequest, ModelResponse
 
 
 def draw_options() -> tuple[Option, ...]:
@@ -92,8 +95,8 @@ draw_cmd = on_alconna(
 @dataclass(frozen=True)
 class _DrawRound:
     requirements: ImageRequirements
-    user_message: Message
-    image_record: Message
+    user_message: "ModelRequest"
+    image_record: "ModelResponse"
 
 
 async def handle_draw(
@@ -134,7 +137,7 @@ async def handle_draw(
         prepared: ImageTask,
         current_requirements: ImageRequirements,
         prompt: str,
-        references: list[ImageContent] | None,
+        references: "list[BinaryImage] | None",
         message_id: str,
     ) -> None:
         await send_reaction("thinking", message_id=message_id)
@@ -151,7 +154,12 @@ async def handle_draw(
         if use_context:
             if image_record is None:
                 await matcher.finish("生图服务没有返回可续画的图片记录；已停止多轮绘图")
-            rounds.append(_DrawRound(current_requirements, Message.user(prompt, references), image_record))
+            from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+            from .model import user_prompt
+
+            user_message = ModelRequest([UserPromptPart(user_prompt(prompt, references))])
+            rounds.append(_DrawRound(current_requirements, user_message, image_record))
 
     await draw_turn(task, requirements, text, images, msg_id)
     if not use_context:

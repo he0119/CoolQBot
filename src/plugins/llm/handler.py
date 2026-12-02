@@ -18,7 +18,6 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import AgentRunError, UnexpectedModelBehavior
 from pydantic_ai.messages import (
-    BinaryContent,
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
@@ -27,11 +26,12 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RequestUsage, UsageLimits
 
 from .config import ModelCapability, plugin_config
-from .providers import ProviderError, get_provider, prepare_chat_model
-from .schemas import Completion, Message, Usage
+from .model import open_model, response_completion, user_prompt
+from .model_support import ProviderError
+from .schemas import Completion
 from .tools import ToolContext, ToolResult, registry
 from .tools.image import IMAGE_TOOL_NAME, ImageToolContext, ImageToolOptions, ImageToolTurn
 
@@ -40,11 +40,8 @@ if TYPE_CHECKING:
 
     from pydantic_ai import RunContext
     from pydantic_ai.capabilities.abstract import WrapModelRequestHandler
-    from pydantic_ai.messages import ModelMessage, UserContent
+    from pydantic_ai.messages import BinaryImage, ModelMessage
     from pydantic_ai.models import ModelRequestContext
-
-    from .providers import Provider
-    from .schemas import ImageContent
 
 
 REQUEST_LIMIT_PROMPT = (
@@ -77,14 +74,6 @@ RequestWaitNotifier = Callable[[int, int, int], Awaitable[None]]
 
 def _select_tool_names(*, enable_tools: bool, allow_image: bool) -> frozenset[str]:
     return frozenset(name for name in registry.names() if (allow_image if name == IMAGE_TOOL_NAME else enable_tools))
-
-
-def _user_prompt(content: str, images: list[ImageContent] | None) -> str | list[UserContent]:
-    if not images:
-        return content
-    parts: list[UserContent] = [content] if content else []
-    parts.extend(BinaryContent(image.data, media_type=image.mimetype) for image in images)
-    return parts
 
 
 def _with_tool_denials(message: ModelMessage, allowed: frozenset[str]) -> ModelMessage:
@@ -120,16 +109,15 @@ def _request_limit_reply(messages: Sequence[ModelMessage], model: str) -> ModelR
 class _TurnPolicy(AbstractCapability[ToolContext]):
     """控制模型请求的次数及最后一次请求，工具由 Agent 执行。"""
 
-    provider: Provider
     allowed: frozenset[str]
     limit: int
     prefix_length: int
     log_id: str
     request_count: int = 0
     tool_call_count: int = 0
-    usage: Usage = field(default_factory=Usage)
+    usage: RequestUsage = field(default_factory=RequestUsage)
     model: str = ""
-    images: list[ImageContent] = field(default_factory=list)
+    images: list[BinaryImage] = field(default_factory=list)
     empty_reply: tuple[Completion, list[ModelMessage]] | None = None
 
     async def wrap_model_request(
@@ -149,7 +137,7 @@ class _TurnPolicy(AbstractCapability[ToolContext]):
             outbound.append(ModelRequest([UserPromptPart(LAST_TOOL_REQUEST_PROMPT)]))
         try:
             response = await handler(replace(request_context, messages=outbound))
-            completion = self.provider.completion(response)
+            completion = response_completion(response)
         except ProviderError:
             if not is_final:
                 raise
@@ -159,18 +147,18 @@ class _TurnPolicy(AbstractCapability[ToolContext]):
         self.usage = self.usage + completion.usage
         self.model = completion.model or self.model
         self.images.extend(completion.images)
+        calls = response.tool_calls
         if is_final and (
-            completion.tool_calls
+            calls
             or DSML_TOOL_CALL_PATTERN.search(completion.content)
             or not (completion.content.strip() or completion.images)
         ):
             logger.warning("LLM 收尾回包无效，使用已取得的工具结果（会话={}）", self.log_id)
             return _request_limit_reply(messages[self.prefix_length :], self.model)
-        if completion.tool_calls and not self.allowed:
+        if calls and not self.allowed:
             raise ProviderError("当前模式不允许工具调用")
-        self.tool_call_count += len(completion.tool_calls)
-        response = completion.message.model_response or response
-        if not response.text and not completion.tool_calls:
+        self.tool_call_count += len(calls)
+        if not response.text and not calls:
             if completion.content:
                 # Responses 把拒绝说明放在模型元数据中。作为助手回复回放，续聊能保留这段说明。
                 response = replace(response, parts=[*response.parts, TextPart(completion.content)])
@@ -231,7 +219,7 @@ class LLMHandler:
     async def ask(
         self,
         content: str,
-        images: list[ImageContent] | None = None,
+        images: list[BinaryImage] | None = None,
         *,
         on_request_wait: RequestWaitNotifier | None = None,
     ) -> Completion:
@@ -241,7 +229,7 @@ class LLMHandler:
     async def _ask_turn(
         self,
         content: str,
-        images: list[ImageContent] | None,
+        images: list[BinaryImage] | None,
         *,
         on_request_wait: RequestWaitNotifier | None,
     ) -> Completion:
@@ -249,12 +237,9 @@ class LLMHandler:
             raise ValueError(f"模型 {self.model_name} 未声明 vision 能力，不能接收图片")
         if not self.model.base_url:
             raise ValueError(f"模型 {self.model_name} 未配置 base_url，且未设置 LLM__BASE_URL")
-        provider = get_provider(self.model.provider)(
-            prepare_chat_model(self.model), session_affinity=self.session_affinity
-        )
-        prompt = _user_prompt(content, images)
+        prompt = user_prompt(content, images)
         started_at = perf_counter()
-        turn = _TurnPolicy(provider, self.tool_names, self.max_requests, len(self._history), self.log_id)
+        turn = _TurnPolicy(self.tool_names, self.max_requests, len(self._history), self.log_id)
         tool_context = ToolContext(session_id=self.session_id)
         image_turn = None
         if self.image_tool is not None and IMAGE_TOOL_NAME in self.tool_names:
@@ -275,7 +260,7 @@ class LLMHandler:
             else None
         )
         try:
-            async with provider.open_model() as model:
+            async with open_model(self.model, session_affinity=self.session_affinity) as model:
                 try:
                     result = await self._agent.run(
                         prompt,
@@ -290,7 +275,7 @@ class LLMHandler:
                         raise
                     completion, new_messages = turn.empty_reply
                 else:
-                    completion = provider.completion(result.response)
+                    completion = response_completion(result.response)
                     new_messages = result.new_messages()
         except Exception as error:
             if image_turn is None or (image_turn.result is None and not image_turn.error):
@@ -298,7 +283,7 @@ class LLMHandler:
                     raise ProviderError(str(error)) from error
                 raise
             logger.warning("LLM 绘图后文字回复失败（会话={}，错误类型={}）", self.log_id, type(error).__name__)
-            completion = Completion(Message.assistant("文字回复失败。"))
+            completion = Completion("文字回复失败。", turn.usage)
             summary = completion.content
             if image_turn.result is not None:
                 generated = image_turn.result
@@ -334,7 +319,7 @@ class LLMHandler:
         )
         return completion
 
-    def _remember_turn(self, messages: list[ModelMessage], images: list[ImageContent]) -> None:
+    def _remember_turn(self, messages: list[ModelMessage], images: list[BinaryImage]) -> None:
         self._turn_starts.append(len(self._history))
         for message in messages:
             if isinstance(message, ModelRequest):
