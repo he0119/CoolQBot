@@ -3,7 +3,7 @@
 查询副本输出数据。
 """
 
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from nonebot import get_driver, logger
 from nonebot.plugin import PluginMetadata, inherit_supported_adapters
@@ -17,9 +17,22 @@ from src.utils.helpers import strtobool
 from src.utils.permission import is_superuser
 from src.utils.remote_data import RemoteDataError
 
-from .api import fflogs
+from .api import fflogs, query_fflogs_character_ranking
 from .config import plugin_config
 from .data import FFLOGS_DATA
+
+if TYPE_CHECKING:
+    from pydantic_ai import Tool
+
+
+def llm_tools() -> "list[Tool[None]]":
+    if not plugin_config.fflogs_token:
+        return []
+
+    from pydantic_ai import Tool
+
+    return [Tool(query_fflogs_character_ranking, docstring_format="google", require_parameter_descriptions=True)]
+
 
 __plugin_meta__ = PluginMetadata(
     name="FFLogs",
@@ -42,6 +55,7 @@ __plugin_meta__ = PluginMetadata(
 查询他人绑定的角色
 /dps @他人""",
     supported_adapters=inherit_supported_adapters("nonebot_plugin_alconna", "nonebot_plugin_user"),
+    extra={"llm_tools": llm_tools},
 )
 
 plugin_data = get_plugin_data()

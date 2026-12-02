@@ -4,7 +4,7 @@
 """
 
 from dataclasses import dataclass
-from typing import Never
+from typing import TYPE_CHECKING, Never
 
 from arclet.alconna import AllParam, store_true
 from nonebot.adapters import Bot, Event
@@ -36,12 +36,14 @@ from .content import extract_dialogue_content, extract_follow_up, fetch_message_
 from .data_source import get_available_model_names, get_model_name, get_tts_model
 from .draw import ImageOptions, draw_options, handle_draw
 from .draw import draw_cmd as draw_cmd
-from .handler import LLMHandler
-from .providers import ProviderError
+from .model_support import ProviderError
 from .reply import ReplySender, send_reaction
 from .rules import MENTION_RULE, NON_PRIVATE_RULE
-from .schemas import ImageContent
-from .tools.image import ImageToolOptions
+
+if TYPE_CHECKING:
+    from pydantic_ai.messages import BinaryImage
+
+    from .handler import LLMHandler
 
 chat_command = Alconna(
     "chat",
@@ -134,7 +136,7 @@ class LLMSetupError(ValueError):
 class Dialogue:
     """一次对话命令用到的请求处理器与回复发送器"""
 
-    handler: LLMHandler
+    handler: "LLMHandler"
     sender: ReplySender
 
 
@@ -175,10 +177,14 @@ async def _create_dialogue(
 
     image_tool = None
     if allow_image:
+        from .tools.image import ImageToolOptions
+
         try:
             image_tool = ImageToolOptions(image_options.name, image_options.requirements())
         except ProviderError as error:
             raise LLMSetupError(str(error), at_sender=True) from error
+
+    from .handler import LLMHandler
 
     handler = LLMHandler(
         name,
@@ -331,7 +337,7 @@ _register_chat_handler(llm_mention, quote_reply=True)
 async def _handle_with_context(
     dialogue: Dialogue,
     text: str,
-    images: list[ImageContent] | None,
+    images: "list[BinaryImage] | None",
     *,
     message_id: str | None = None,
     finish_matcher: type[Matcher] = chat_cmd,
@@ -398,9 +404,9 @@ async def _send_request_wait_notice(
 
 
 async def _ask(
-    handler: LLMHandler,
+    handler: "LLMHandler",
     text: str,
-    images: list[ImageContent] | None,
+    images: "list[BinaryImage] | None",
     *,
     message_id: str | None = None,
     finish_matcher: type[Matcher] = chat_cmd,

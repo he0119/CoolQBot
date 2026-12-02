@@ -17,7 +17,9 @@ from .image_service import format_image_failure
 from .tts import TTSError, text_to_speech
 
 if TYPE_CHECKING:
-    from .schemas import Completion, ImageContent, ImageResult
+    from pydantic_ai.messages import BinaryImage
+
+    from .schemas import Completion, ImageResult
 
 THINK_PATTERN = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 """部分服务商把推理内容混在正文的 think 标签里"""
@@ -109,7 +111,7 @@ async def send_reaction(
         logger.opt(exception=e).debug("发送大模型响应状态失败，已忽略")
 
 
-async def _send_images(images: list[ImageContent], *, reply_to: str | bool) -> None:
+async def _send_images(images: list[BinaryImage], *, reply_to: str | bool) -> None:
     for image in images:
         await UniMessage.image(raw=image.data).send(reply_to=reply_to)
 

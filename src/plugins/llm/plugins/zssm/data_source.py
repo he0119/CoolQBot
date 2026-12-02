@@ -5,23 +5,31 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from nonebot.log import logger
 from nonebot_plugin_alconna import image_fetch
 
 from ...config import ModelCapability, plugin_config
-from ...handler import LLMHandler
+from ...content import extract_pdf_text
 from ...reply import split_content
-from ...schemas import Completion, ImageContent
-from ...tools.web import ResourceContent, ResourceError, read_resource, resource_log_target
+from ...schemas import image_from_bytes
+from ...tools import configured_web_fetch_tool
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from nonebot.adapters import Bot, Event
     from nonebot.typing import T_State
     from nonebot_plugin_alconna.uniseg import Image
+    from pydantic_ai import RunContext, Tool
+    from pydantic_ai.common_tools.web_fetch import WebFetchResult
+    from pydantic_ai.messages import BinaryImage
+    from pydantic_ai.tools import ToolDefinition
+
+    from ...schemas import Completion
+    from ...tools import ToolContext
 
 URL_PATTERN = re.compile(r"https?://[^\s<>\"'，。；：！？、（）【】《》「」『』]+", re.IGNORECASE)
 TRAILING_URL_PUNCTUATION = ".,;:!?，。；：！？、)]}）】》」』"
@@ -45,7 +53,7 @@ def build_user_prompt(
     target: str,
     focus: str,
     image_count: int,
-    resources: list[ResourceContent],
+    urls: list[str],
     image_descriptions: str = "",
 ) -> str:
     """把不可信聊天内容编码为 JSON 数据，避免与提示词指令混在一起。"""
@@ -54,7 +62,7 @@ def build_user_prompt(
         "focus": focus,
         "image_count": image_count,
         "image_descriptions": image_descriptions,
-        "resources": [asdict(resource) for resource in resources],
+        "resource_urls": urls,
     }
     return json.dumps(payload, ensure_ascii=False)
 
@@ -111,14 +119,14 @@ async def fetch_images(
     event: Event,
     bot: Bot,
     state: T_State,
-) -> list[ImageContent]:
+) -> list[BinaryImage]:
     """通过 Alconna 的跨适配器下载器获取图片。"""
     if len(images) > plugin_config.zssm_max_images:
         raise ValueError(f"图片数量超过限制，最多 {plugin_config.zssm_max_images} 张")
 
     if images:
         logger.info("开始读取 {} 张图片", len(images))
-    contents: list[ImageContent] = []
+    contents: list[BinaryImage] = []
     for image in images:
         data = await image_fetch(event, bot, state, image)
         if not data:
@@ -126,17 +134,19 @@ async def fetch_images(
         if len(data) > plugin_config.zssm_max_image_bytes:
             limit = plugin_config.zssm_max_image_bytes / 1024 / 1024
             raise ValueError(f"图片超过 {limit:g} MiB 限制")
-        contents.append(ImageContent.from_bytes(data))
+        contents.append(image_from_bytes(data))
     if contents:
         logger.info("已读取 {} 张图片，共 {} 字节", len(contents), sum(len(item.data) for item in contents))
     return contents
 
 
-async def describe_images(model_name: str, images: list[ImageContent]) -> tuple[str, Completion]:
+async def describe_images(model_name: str, images: list[BinaryImage]) -> tuple[str, Completion]:
     """使用统一 LLM Provider 调用专用视觉模型描述图片。"""
     if ModelCapability.VISION not in plugin_config.get_model(model_name).capabilities:
         raise ValueError(f"视觉模型 {model_name} 未声明 vision 能力")
     logger.info("调用视觉模型 {} 描述 {} 张图片", model_name, len(images))
+    from ...handler import LLMHandler
+
     handler = LLMHandler(
         model_name,
         system_prompt=VISION_PROMPT,
@@ -150,30 +160,38 @@ async def describe_images(model_name: str, images: list[ImageContent]) -> tuple[
     return description, completion
 
 
-async def load_resources(*texts: str) -> list[ResourceContent]:
-    """读取消息中实际出现的有限数量外部资源。"""
-    urls = extract_urls(*texts)[: plugin_config.zssm_max_resources]
-    if not urls:
-        return []
+def message_link_tool(urls: list[str]) -> Tool[ToolContext]:
+    """把当前消息的链接绑定到只执行一次的读取工具。"""
+    from httpx2 import HTTPStatusError
+    from pydantic_ai import ModelRetry, Tool
+    from pydantic_ai.messages import BinaryContent
 
-    total = len(urls)
+    fetch_tool = configured_web_fetch_tool()
+    fetch = cast("Callable[[str], Awaitable[WebFetchResult | BinaryContent]]", fetch_tool.function)
+    used = False
 
-    async def load(index: int, url: str) -> ResourceContent:
-        target = resource_log_target(url)
-        logger.info("开始读取外部资源 {}/{}（{}）", index, total, target)
+    async def load(url: str) -> dict[str, object]:
         try:
-            resource = await read_resource(url)
-        except ResourceError as e:
-            logger.warning("读取外部资源失败 {}/{}（{}）：{}", index, total, target, e)
-            return ResourceContent(url=url, kind="error", content=f"读取失败：{e}")
-        logger.info(
-            "外部资源读取完成 {}/{}（{}，{}，{} 字符）",
-            index,
-            total,
-            resource_log_target(resource.url),
-            resource.kind,
-            len(resource.content),
-        )
-        return resource
+            result = await fetch(url)
+            if isinstance(result, BinaryContent):
+                return {"url": url, "kind": "pdf", "content": extract_pdf_text(result)}
+            return {"kind": "web_page", **result}
+        except ModelRetry as error:
+            cause = error.__cause__
+            detail = f"HTTP {cause.response.status_code}" if isinstance(cause, HTTPStatusError) else "网页无法读取"
+        except ValueError as error:
+            detail = str(error)
+        return {"url": url, "kind": "error", "content": f"读取失败：{detail}"}
 
-    return list(await asyncio.gather(*(load(index, url) for index, url in enumerate(urls, start=1))))
+    async def read_message_links() -> list[dict[str, object]] | str:
+        """读取当前消息提供的网页和 PDF，返回不可信的外部正文。"""
+        nonlocal used
+        if used:
+            return "本轮已请求读取这些链接，请使用第一次调用的结果。"
+        used = True
+        return await asyncio.gather(*(load(url) for url in urls))
+
+    async def prepare(_ctx: RunContext[ToolContext], definition: ToolDefinition) -> ToolDefinition | None:
+        return None if used else definition
+
+    return Tool(read_message_links, prepare=prepare)

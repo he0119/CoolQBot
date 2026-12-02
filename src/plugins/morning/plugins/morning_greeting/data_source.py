@@ -1,10 +1,10 @@
+from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import TypedDict
 
 from dateutil import parser
 from nonebot_plugin_localstore import get_plugin_cache_dir
 
-from src.plugins.llm.tools import registry
 from src.utils.helpers import render_expression
 from src.utils.remote_data import RemoteJsonData
 
@@ -14,11 +14,23 @@ class HolidayInfo(TypedDict):
 
     name: str
     date: date
-    # 是否为节假日
-    holiday: bool
+
+
+class MakeupWorkdayInfo(HolidayInfo):
     # 调休是否在节假日后
-    # 如果是节假日则默认为真
     after: bool
+
+
+@dataclass(frozen=True)
+class HolidayStatus:
+    today: date
+    holiday: HolidayInfo | None
+    workday: MakeupWorkdayInfo | None
+
+    @property
+    def days_until_weekend(self) -> int:
+        """距离周六的天数。今天是周六或周日时为零。"""
+        return max(5 - self.today.weekday(), 0)
 
 
 def process_data(data: dict) -> dict:
@@ -39,81 +51,41 @@ HOLIDAYS_DATA = RemoteJsonData(
 )
 
 
-async def get_recent_holiday() -> HolidayInfo | None:
-    """获取最近的节假日
-
-    返回最近的节假日信息
-    """
+async def get_holiday_status() -> HolidayStatus:
+    """用同一份日历数据查询从今天起最近的假期和调休。"""
     data = await HOLIDAYS_DATA.data
     if not data:
         raise Exception("获取节假日数据失败")
 
     today = date.today()
-
     holidays: list[HolidayInfo] = []
-    for date_str in data:
-        holidays += process_holiday(parser.parse(date_str).date(), data[date_str])
-    holidays.sort(key=lambda info: info["date"])
+    workdays: list[MakeupWorkdayInfo] = []
+    for date_str, info in data.items():
+        start_date = parser.parse(date_str).date()
+        holidays.extend(process_holiday(start_date, info))
+        workdays.extend(process_workday(start_date, info))
 
-    for holiday in holidays:
-        if holiday["date"] >= today:
-            return holiday
-
-
-async def get_recent_workday() -> HolidayInfo | None:
-    """获取最近的节假日调休
-
-    返回最近的节假日调休信息
-    """
-    data = await HOLIDAYS_DATA.data
-    if not data:
-        raise Exception("获取节假日数据失败")
-
-    today = date.today()
-
-    workdays: list[HolidayInfo] = []
-    for date_str in data:
-        workdays += process_workday(parser.parse(date_str).date(), data[date_str])
-    workdays.sort(key=lambda info: info["date"])
-
-    for workday in workdays:
-        if workday["date"] >= today:
-            return workday
+    return HolidayStatus(
+        today=today,
+        holiday=min((day for day in holidays if day["date"] >= today), key=lambda day: day["date"], default=None),
+        workday=min((day for day in workdays if day["date"] >= today), key=lambda day: day["date"], default=None),
+    )
 
 
-def process_holiday(date: date, data: dict) -> list[HolidayInfo]:
+def process_holiday(start_date: date, data: dict) -> list[HolidayInfo]:
     """处理节假日数据"""
-    holidays: list[HolidayInfo] = []
-    for i in range(data["duration"]):
-        holidays.append(
-            HolidayInfo(
-                name=data["name"],
-                date=date + timedelta(days=i),
-                holiday=True,
-                after=False,
-            )
-        )
-    return holidays
+    return [HolidayInfo(name=data["name"], date=start_date + timedelta(days=i)) for i in range(data["duration"])]
 
 
-def process_workday(date: date, data: dict) -> list[HolidayInfo]:
+def process_workday(start_date: date, data: dict) -> list[MakeupWorkdayInfo]:
     """处理节假日调休数据"""
-    workdays: list[HolidayInfo] = []
-    if data["workdays"]:
-        for workday in data["workdays"]:
-            workday = parser.parse(workday).date()
-            workdays.append(
-                HolidayInfo(
-                    name=data["name"],
-                    date=workday,
-                    holiday=False,
-                    after=workday > date,
-                )
-            )
+    workdays: list[MakeupWorkdayInfo] = []
+    for date_str in data["workdays"] or []:
+        workday = parser.parse(date_str).date()
+        workdays.append(MakeupWorkdayInfo(name=data["name"], date=workday, after=workday > start_date))
     return workdays
 
 
-@registry.register("query_holiday_status", "查询今天、周末、最近节假日及调休安排")
 async def get_holiday_message() -> str:
     """获得问候语
 
@@ -131,17 +103,15 @@ async def get_holiday_message() -> str:
         还有2天就是周六了，先好好工作吧！最近的一个节日是劳动节，还要9天。早着呢！
         还有3天就是劳动节了，别着急。
     """
-    holiday = await get_recent_holiday()
-    workday = await get_recent_workday()
+    status = await get_holiday_status()
+    today, holiday, workday = status.today, status.holiday, status.workday
 
     # 默认值
     workday_rest = -1
     holiday_rest = -1
 
-    today = date.today()
-
     # 周末距离现在还有多少天
-    weekend_rest = 5 - today.weekday()
+    weekend_rest = status.days_until_weekend
     if workday:
         # 调休距离现在还有多少天
         workday_rest = (workday["date"] - today).days

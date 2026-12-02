@@ -94,7 +94,7 @@ def test_static_pixels_take_precedence_over_described_hd(requirements_type: type
 
 
 def test_hd_size_conflict_depends_on_effective_format(requirements_type: type[ImageRequirements]):
-    from src.plugins.llm.providers import ProviderError
+    from src.plugins.llm.model_support import ProviderError
 
     options = requirements_type.from_options(size="960x960", hd=True)
     assert options.with_prompt("画一张 12 帧的 GIF 动图") == requirements_type(
@@ -118,7 +118,7 @@ def test_hd_size_conflict_depends_on_effective_format(requirements_type: type[Im
     ],
 )
 def test_prompt_reports_compatibility_errors(requirements_type: type[ImageRequirements], prompt, error):
-    from src.plugins.llm.providers import ProviderError
+    from src.plugins.llm.model_support import ProviderError
 
     with pytest.raises(ProviderError, match=error):
         requirements_type().with_prompt(prompt)
@@ -134,7 +134,7 @@ def test_prompt_reports_compatibility_errors(requirements_type: type[ImageRequir
     ],
 )
 def test_options_report_compatibility_errors(requirements_type: type[ImageRequirements], options, error):
-    from src.plugins.llm.providers import ProviderError
+    from src.plugins.llm.model_support import ProviderError
 
     with pytest.raises(ProviderError, match=error):
         requirements_type.from_options(**options)
@@ -173,7 +173,7 @@ def test_follow_up_clears_hd_when_fixed_pixels_are_incompatible_with_static(requ
 
 
 def test_follow_up_rejects_conflicts_in_the_current_turn(requirements_type: type[ImageRequirements]):
-    from src.plugins.llm.providers import ProviderError
+    from src.plugins.llm.model_support import ProviderError
 
     initial = requirements_type(output_format="gif", size="960x960", frame_count=8)
     with pytest.raises(ProviderError, match="图片描述的宽高比 16:9 与尺寸 960x720 冲突"):

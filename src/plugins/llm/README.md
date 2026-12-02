@@ -8,10 +8,12 @@
 | ------------------------- | ----------------------------- | ----------------------- | ------------------------------------- |
 | `openai_chat_completions` | `{base_url}/chat/completions` | `Authorization: Bearer` | DeepSeek、OpenAI 兼容接口、硅基流动等 |
 | `openai_responses`        | `{base_url}/responses`        | `Authorization: Bearer` | OpenAI Responses API                  |
-| `anthropic_messages`      | `{base_url}/v1/messages`      | `x-api-key`             | Anthropic Claude                      |
+| `anthropic_messages`      | `{base_url}/v1/messages`      | `Authorization: Bearer` | Anthropic Claude                      |
 
-三种格式在请求结构上差异较大（system 提示词的位置、工具定义的嵌套层级、图片编码方式、
-用量字段名各不相同），插件内部统一归一化，命令与配置的使用方式完全一致。
+聊天和「这是什么」使用 Pydantic AI Agent 请求模型、执行工具，并在会话中保留原生消息。框架执行每轮请求的硬上限，检查工具名和参数，并统计成功执行的工具调用。
+机器人负责群组权限、按提问回滚、发送图片和在请求达到上限时生成收尾答案。[Pydantic AI Agent 文档](https://pydantic.dev/docs/ai/core-concepts/agent/)
+
+独立的 `openai_images` 模型使用 OpenAI 官方客户端生成静图和 GIF，也可上传参考图进行编辑。Responses 模型通过 Pydantic AI 调用内置绘图工具。
 
 当前版本仍兼容旧名称 `chat`、`responses` 和 `anthropic`，加载配置时会输出弃用警告；
 这些旧名称将在下个版本移除，请尽快改用表中的完整协议名。
@@ -205,7 +207,7 @@ OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，插件会
 
 使用 OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，可以回复或附上静态 PNG、JPEG 或 WebP，
 再发送 `/draw 把背景改成蓝色` 来用参考图改图。每次改图时回复要改的图片即可。
-`/draw -c` 用于同一个 Responses 生图模型的多轮续画。每轮可用文字调整尺寸、比例等要求。回滚会一并恢复上一轮的图片记录和规格。
+`/draw -c` 用于同一个 Responses 生图模型的多轮续画。机器人会把已生成的图片作为参考图发送。每轮可用文字调整尺寸、比例等要求，回滚可恢复上一轮的图片和规格。
 
 管理员配置见下文的[生图模型配置](#生图模型配置)。
 
@@ -221,31 +223,25 @@ OpenAI 官方 GPT-Image 2.5 和 2.6 的 Sunburst 或 Flare 直连时，插件会
 你（回复群友）：zssm --model claude 重点说明“超光速通信”是否准确
 ```
 
-`--model` 只覆盖本次解释，不会修改群组设置。`-r|--render` 将本次解释的 Markdown 回复渲染为图片，渲染失败时自动回退为文字。未通过 `/llm model set-zssm` 单独设置解释模型时，`zssm` 跟随本群默认模型；`/llm model clear-zssm` 可恢复这一行为。解释模式使用独立提示词且不展示推理过程；默认不开放工具，显式增加 `-a|--agent` 后会为本次解释开放包括 `web_search` 在内的全部工具。机器人的回答引用你发送的 `zssm` 命令。
+`--model` 只覆盖本次解释，不会修改群组设置。`-r|--render` 将本次解释的 Markdown 回复渲染为图片，渲染失败时自动回退为文字。未通过 `/llm model set-zssm` 单独设置解释模型时，`zssm` 跟随本群默认模型；`/llm model clear-zssm` 可恢复这一行为。解释模式使用独立提示词且不展示推理过程。含链接时会提供本条消息的链接读取工具，`-a|--agent` 会额外开放包括 `web_search` 在内的通用查询工具。机器人的回答引用你发送的 `zssm` 命令。
 
 图片处理取决于模型能力：解释模型在 `capabilities` 中声明 `vision` 时，图片直接随解释请求发送，只调用一次；否则优先使用 `/llm model set-zssm-vision` 显式指定的模型，未指定时按全局模型配置顺序自动选择本群首个已启用且声明了 `vision` 的模型，先生成图片描述再解释。`/llm model clear-zssm-vision` 会清除显式选择并恢复自动选择；没有符合条件的模型时会给出明确提示。
 
 超级管理员使用 `/llm model enable <模型名...>` 为本群增量启用一个或多个模型，使用 `/llm model disable <模型名...>` 增量禁用；两个命令都可增加 `--all` 操作全部模型，但不能同时指定具体模型。未设置过的群默认不启用任何模型。默认模型、临时 `--model`、额度查询以及 `zssm` 的解释和视觉模型都不能越过该列表。禁用正在使用的模型时，默认模型会切换到剩余列表第一项，解释和显式视觉模型设置会被清除，视觉模型随后从剩余列表中重新自动选择。
 
-消息中实际出现的网页或 PDF 链接会在调用模型前读取，读取器有以下限制：
+模型需要查看网页或 PDF 正文时，可以调用 `read_message_links`。机器人按出现顺序选取并去重链接，最多选取 `LLM__ZSSM_MAX_RESOURCES` 条，默认为 2 条。工具每轮可下载一批链接，和 `web_fetch` 使用相同的公网地址检查和读取限制。
 
-- 只允许 HTTP(S)，拒绝带登录凭据的 URL，以及指向本机、内网和其他非公网地址的目标；每次重定向都会重新校验。
-- 域名解析到 `LLM__WEB_FETCH_FAKE_IP_RANGES` 配置的网段时放行，用于兼容透明代理的 fake-ip；直接在 URL 里填写这些 IP 仍会拒绝。
-- 限制资源数量、单个资源的下载字节数、PDF 页数与提取文本长度，超长内容会截断。
-- 配置 `LLM__WEB_PROXY` 后，域名由代理解析，上述地址校验只在本地生效，实际能访问到哪些网络取决于代理。
-- 校验和建立连接是两次独立的域名解析，理论上存在 DNS rebinding 的时间差，不适合用在能访问敏感内网的环境里。
-
-所有不可信内容（被解释的文字、关注点、图片描述、网页正文）都以 JSON 数据传给模型，提示词要求模型只把它们当作待解释的数据，不执行其中的指令。
+被解释的文字、关注点和图片描述以 JSON 数据传给模型，网页和 PDF 正文通过工具结果传入。提示词要求模型把这些内容当作待解释的数据。
 
 ## 日志
 
 每个 `LLMHandler` 使用随机会话亲和 ID 的前 8 位关联同一轮或多轮对话日志，不包含用户或群组标识。
 
-- `INFO`：记录会话开始/完成、工具名与参数名、Web 搜索/抓取、额度、TTS、回复方式、数量、结果规模和耗时。
-- `DEBUG`：记录每轮 Provider 的协议、流式模式、消息/工具数量、结束原因和 token 用量。
+- `INFO`：记录会话开始/完成、工具名与参数名、额度、TTS、回复方式、数量、结果规模和耗时。
+- `DEBUG`：记录每次请求的配置模型、实际模型、工具调用数量、结束原因和 token 用量。
 - `WARNING`：记录失败阶段与异常类型；上游错误正文不会写入日志。
 
-日志不会记录提示词、用户/模型正文、工具参数值、搜索词、API key、TTS 令牌、群号、用户 ID、URL 路径或查询参数。Web 资源只记录主机名。
+插件日志不会记录提示词、用户/模型正文、工具参数值、搜索词、API key、TTS 令牌、群号、用户 ID、URL 路径或查询参数。
 
 ## 配置说明
 
@@ -275,21 +271,16 @@ LLM__MAX_REQUESTS=10
 # Agent 首次模型请求开始后的等待提示延迟，以及后续重复提示的间隔（秒）
 LLM__REQUEST_NOTICE_DELAY=20
 LLM__REQUEST_NOTICE_INTERVAL=30
-# 网页搜索配置；结果数量还会受模型传入的 max_results 限制
+# 单次网页搜索的结果数上限和超时时间（秒）
 LLM__WEB_SEARCH_MAX_RESULTS=5
 LLM__WEB_SEARCH_TIMEOUT=10
-LLM__WEB_SEARCH_REGION=wt-wt
-LLM__WEB_SEARCH_SAFESEARCH=moderate
-LLM__WEB_SEARCH_BACKEND=auto
-# 网页/PDF 读取限制，同时用于 zssm 自动读取外部资料
+# 可选，代理只用于网页搜索
+LLM__WEB_PROXY=
+# 网页和 PDF 的读取限制，zssm 读取消息链接时也使用这些限制
 LLM__WEB_FETCH_MAX_BYTES=10485760
 LLM__WEB_FETCH_MAX_CHARS=30000
 LLM__WEB_FETCH_MAX_PDF_PAGES=50
 LLM__WEB_FETCH_TIMEOUT=30
-# 可选，网页搜索以及下载网页与 PDF 时使用的代理
-LLM__WEB_PROXY=
-# 域名经透明代理解析到 fake-ip 时允许的网段
-LLM__WEB_FETCH_FAKE_IP_RANGES='["198.18.0.0/15"]'
 # 多轮对话等待用户输入的超时时间（秒）
 LLM__CONTEXT_TIMEOUT=120
 
@@ -373,7 +364,7 @@ LLM__TTS_MODEL=default
 | `prompt`       | 人设，留空时回退到 `LLM__PROMPT`                                               |
 | `proxy`        | 代理地址                                                                       |
 | `stream`       | 是否流式请求，留空时回退到 `LLM__STREAM`                                       |
-| `max_tokens`   | 最大输出 token 数（`anthropic` 必填，默认 4096）                               |
+| `max_tokens`   | 最大输出 token 数，Claude 请求在未配置时使用 4096                              |
 | `temperature`  | 采样温度                                                                       |
 | `timeout`      | 非流式请求超时时间（秒）                                                       |
 | `extra_body`   | 附加到请求体的额外字段，用于传各服务商特有参数                                 |
@@ -387,8 +378,7 @@ LLM__TTS_MODEL=default
 可通过 `extra_body.reasoning`、`extra_body.text` 配置，具体取值取决于所选模型。
 `max_tokens` 会转换为 `max_output_tokens`，包含推理 token；`temperature` 留空时不发送。
 
-插件在本地维护完整上下文，Responses 默认发送 `store: false`，并请求加密推理数据以兼容旧版
-接口；后续请求保留原始输出中的加密推理、助手 `phase` 和图片生成结果。可通过 `extra_body`
+插件在本地维护对话上下文，Responses 默认发送 `store: false`。Pydantic AI 负责请求和回传模型支持的加密推理数据。可通过 `extra_body`
 显式覆盖 `store`、`include` 等字段。接入方式参考 OpenAI 的
 [Responses 迁移指南](https://developers.openai.com/api/docs/guides/migrate-to-responses)、
 [推理上下文说明](https://developers.openai.com/api/docs/guides/reasoning)和
@@ -474,32 +464,30 @@ DeepSeek 字段与鉴权方式以[官方余额接口文档](https://api-docs.dee
 | `query_ff14_fashion_report`      | 查询本周时尚品鉴满分攻略                      |
 | `query_fflogs_character_ranking` | 查询国服角色的 FFLogs 副本排名                |
 
-普通 `/chat`、@ 对话和 `zssm` 不会发送任何工具定义；带 `-a|--agent` 的调用会发送全部已注册工具，`/agent` 是 `/chat -a` 的快捷写法。
-`web_search` 使用 `ddgs` 搜索并限制单次结果数；
-模型需要详细内容时，可继续调用 `web_fetch` 读取搜索结果。
-`web_fetch` 只接受 HTTP(S) URL，会校验每次重定向并拒绝本机、内网和其他非公网地址，同时限制下载大小、
-PDF 页数和提取字符数。两项工具返回的内容都带有“不可信外部数据”标记，来源 URL 会一并交给模型。
+带 `-a|--agent` 的调用会按轮收集已加载插件提供的查询工具，`/agent` 是 `/chat -a` 的快捷写法。含链接的 `zssm` 可以按需读取消息中的链接。
+`web_search` 使用 Pydantic AI 的 DuckDuckGo 搜索工具。模型只传入搜索词，单次结果数由 `LLM__WEB_SEARCH_MAX_RESULTS` 限制。
+模型需要查看正文时，可调用 `web_fetch` 读取搜索结果。两项工具都将来源链接交给模型，提示词要求模型把搜索结果和网页正文当作未经核实的外部资料。
 
-三个最终幻想 XIV 工具随 `/chat -a`（或快捷写法 `/agent`）提供：物价查询默认使用猫小胖大区，也可以显式指定国服服务器或大区；
-时尚品鉴返回当前攻略及来源链接；FFLogs 角色排名需要配置 `FFLOGS_TOKEN`，并显式提供副本、角色名和服务器名。
+`web_fetch` 使用 Pydantic AI 的正文读取工具，只接受 HTTP(S) 链接。工具会检查每次重定向，只连接通过检查的公网地址。
+如果透明代理把域名解析成它分配的非公网地址，工具会拒绝读取。下载大小、提取字符数、PDF 提取页数和下载超时均可配置。
+
+物价查询默认使用猫小胖大区，也可以显式指定国服服务器或大区。
+时尚品鉴返回当前攻略及来源链接。配置 `FFLOGS_TOKEN` 后才会提供角色排名工具，调用时需要副本、角色名和服务器名。
+节假日工具返回查询日期、距离周末的天数、下一次放假和调休的日期。
 
 旧版 `LLM__ZSSM_MAX_RESOURCE_BYTES`、`LLM__ZSSM_MAX_RESOURCE_CHARS`、`LLM__ZSSM_MAX_PDF_PAGES`、
-`LLM__ZSSM_RESOURCE_TIMEOUT`、`LLM__ZSSM_RESOURCE_PROXY` 与 `LLM__ZSSM_RESOURCE_FAKE_IP_RANGES`
-仍作为上述通用 Web 配置的兼容别名，无需立即修改已有部署。
+`LLM__ZSSM_RESOURCE_TIMEOUT` 仍可作为对应读取配置的别名。
+`LLM__ZSSM_RESOURCE_PROXY` 仍是 `LLM__WEB_PROXY` 的别名。两种写法现在都只为网页搜索设置代理。
 
 ## 注册工具
 
-在自己的模块中向注册表登记工具，模型即可按需调用。导入注册表前先用 `require` 声明依赖大模型插件，
-保证它先于本插件加载（带子插件的插件在父插件的 `__init__.py` 里声明即可）：
+在插件的 `PluginMetadata.extra` 中设置 `llm_tools`。启用工具的对话会调用该函数，函数返回原生 `Tool` 列表。
+子插件在自己的元数据中声明工具，工具名称在同一轮中必须唯一。
 
 ```python
-from nonebot import require
-
-require("src.plugins.llm")
-from src.plugins.llm.tools import registry
+from nonebot.plugin import PluginMetadata
 
 
-@registry.register("query_example", "查询示例数据")
 async def query_example(name: str) -> str:
     """查询示例数据
 
@@ -507,6 +495,21 @@ async def query_example(name: str) -> str:
         name: 查询名称
     """
     return f"{name} 的查询结果"
+
+
+def llm_tools():
+    from pydantic_ai import Tool
+
+    return [Tool(query_example, docstring_format="google")]
+
+
+__plugin_meta__ = PluginMetadata(
+    name="示例插件",
+    description="查询示例数据",
+    usage="/agent 查询示例数据",
+    extra={"llm_tools": llm_tools},
+)
 ```
 
-参数 schema 由函数签名与 docstring 的 `Args` 小节自动生成，无默认值的参数为必填。
+框架从 Python 类型标注和文档字符串的 `Args` 小节生成参数定义并校验调用。
+需要会话信息的工具可声明首个参数 `ctx: RunContext[ToolContext]`，由机器人注入 `ctx.deps.session_id`。

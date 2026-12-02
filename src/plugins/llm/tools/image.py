@@ -6,16 +6,17 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from nonebot.log import logger
+from pydantic_ai import RunContext, ToolReturn
 
 from ..image_requirements import ImageRequirements
 from ..image_service import select_image_task
-from ..providers import ProviderError
-from . import ToolContext, ToolResult, registry
+from ..model_support import ProviderError
+from . import ToolContext
 
 if TYPE_CHECKING:
-    from ..schemas import ImageContent, ImageResult
+    from pydantic_ai.messages import BinaryImage
 
-IMAGE_TOOL_NAME = "generate_image"
+    from ..schemas import ImageResult
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,7 @@ class ImageToolTurn:
     session_id: str
     session_affinity: str
     options: ImageToolOptions
-    attachments: list[ImageContent] | None = None
+    attachments: list[BinaryImage] | None = None
     attempted: bool = False
     result: ImageResult | None = None
     error: ProviderError | None = None
@@ -59,26 +60,23 @@ class ImageToolContext(ToolContext):
     image_turn: ImageToolTurn
 
 
-@registry.register(
-    IMAGE_TOOL_NAME,
-    "按文字描述生成图片，或按用户要求编辑附件。每轮最多调用一次，成功图片会随回复发送给用户。",
-    needs_context=True,
-)
-async def generate_image(prompt: str, use_reference: bool = False, *, context: ToolContext) -> ToolResult:
-    """生成或编辑图片。
+async def generate_image(
+    ctx: RunContext[ToolContext], /, prompt: str, use_reference: bool = False
+) -> str | ToolReturn[str]:
+    """按描述生成图片或编辑附件，每轮最多调用一次。成功图片会随回复发给用户。
 
     Args:
         prompt: 图片描述，尽量写清主体、风格和构图
         use_reference: 仅在用户要求以本轮附件为参考或编辑附件时设为 true
     """
-    if not isinstance(context, ImageToolContext):
-        return ToolResult(text="错误：本轮未启用生图工具")
+    if not isinstance(ctx.deps, ImageToolContext):
+        return "错误：本轮未启用生图工具"
     try:
-        result = await context.image_turn.run(prompt, use_reference=use_reference)
+        result = await ctx.deps.image_turn.run(prompt, use_reference=use_reference)
     except ProviderError as error:
         logger.warning("LLM 图片生成失败（错误={}）", error)
-        return ToolResult(text=f"错误：生成图片失败：{error}")
-    return ToolResult(
-        text=f"使用生图模型 {result.model_name} 生成了 {len(result.images)} 张图片，将随回复发送给用户。",
-        images=result.images,
+        return f"错误：生成图片失败：{error}"
+    return ToolReturn(
+        f"使用生图模型 {result.model_name} 生成了 {len(result.images)} 张图片，将随回复发送给用户。",
+        metadata=result,
     )

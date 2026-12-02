@@ -1,5 +1,7 @@
 """每日早安"""
 
+from typing import TYPE_CHECKING
+
 from nonebot.exception import ActionFailed
 from nonebot.log import logger
 from nonebot.params import Depends
@@ -17,8 +19,37 @@ from src.utils.annotated import AsyncSession
 from src.utils.helpers import admin_permission, strtobool
 from src.utils.remote_data import RemoteDataError
 
-from .data_source import HOLIDAYS_DATA, get_moring_message
+from .data_source import HOLIDAYS_DATA, get_holiday_status, get_moring_message
 from .models import MorningGreeting
+
+if TYPE_CHECKING:
+    from pydantic_ai import Tool
+
+
+async def query_holiday_status() -> dict[str, object]:
+    """查询从今天起最近的假期和调休日期。"""
+    status = await get_holiday_status()
+    holiday = status.holiday
+    workday = status.workday
+    return {
+        "date": status.today.isoformat(),
+        "days_until_weekend": status.days_until_weekend,
+        "next_holiday": {"name": holiday["name"], "date": holiday["date"].isoformat()} if holiday else None,
+        "next_makeup_workday": {
+            "name": workday["name"],
+            "date": workday["date"].isoformat(),
+            "after_holiday": workday["after"],
+        }
+        if workday
+        else None,
+    }
+
+
+def llm_tools() -> "list[Tool[None]]":
+    from pydantic_ai import Tool
+
+    return [Tool(query_holiday_status, description="查询今天、周末、最近节假日及调休安排")]
+
 
 __plugin_meta__ = PluginMetadata(
     name="每日早安",
@@ -36,6 +67,7 @@ __plugin_meta__ = PluginMetadata(
 获取今天的问好
 /morning today""",
     supported_adapters=inherit_supported_adapters("nonebot_plugin_alconna", "nonebot_plugin_saa"),
+    extra={"llm_tools": llm_tools},
 )
 
 

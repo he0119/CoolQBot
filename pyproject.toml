@@ -52,6 +52,8 @@ dependencies = [
     "playwright==1.64.1",
     "pymupdf>=1.28.2",
     "ddgs>=9.16.1",
+    "pydantic-ai-slim[anthropic,duckduckgo,openai,web-fetch]>=2.77.0,<3",
+    "httpx2>=2.17.0,<3",
 ]
 
 [project.urls]

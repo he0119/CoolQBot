@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from itertools import count
 from typing import Any
 from unittest.mock import call
 from uuid import UUID
@@ -12,9 +13,17 @@ import respx
 from nonebot import get_adapter
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message
 from nonebug import App
+from pydantic_ai import Tool
 from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11, fake_private_message_event_v11
+from tests.plugins.llm.test_providers import (
+    chat_chunk,
+    chat_usage,
+    make_chat_reply,
+    make_responses_reply,
+    sse_response,
+)
 
 
 @pytest.fixture
@@ -32,9 +41,25 @@ def mock_models(mocker):
     for module in ("dialogue", "management"):
         mocker.patch(f"src.plugins.llm.{module}.get_available_model_names", return_value=["test-model"])
         mocker.patch(f"src.plugins.llm.{module}.get_model_name", return_value="test-model")
-    mocker.patch("src.plugins.llm.handler.perf_counter", side_effect=[10.0, 15.1])
+    mocker.patch("src.plugins.llm.handler.perf_counter", side_effect=count(10.0, 5.1))
     reaction = mocker.patch("src.plugins.llm.dialogue.send_reaction")
     return config, reaction
+
+
+@pytest.fixture
+def weather_tool(mocker):
+    """只提供一个本地工具，记录实际执行的次数。"""
+    queried = mocker.AsyncMock(return_value="晴")
+
+    async def get_weather() -> str:
+        return await queried()
+
+    tool = Tool(get_weather, description="查询天气")
+    mocker.patch(
+        "src.plugins.llm.handler.collect_tools",
+        side_effect=lambda *, enable_tools, allow_image: [tool] if enable_tools else [],
+    )
+    return queried
 
 
 def test_dialogue_command_is_separate_from_management(app: App):
@@ -252,19 +277,13 @@ async def test_llm_denies_group_without_available_models(app: App, mocker):
 async def test_llm_chat(app: App, respx_mock: MockRouter, mock_models):
     """发送 /chat 你好得到模型回复。"""
 
-    route = respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "deepseek-v4-flash",
-                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "你好呀"}}],
-                "usage": {
-                    "prompt_tokens": 1967,
-                    "completion_tokens": 410,
-                    "prompt_tokens_details": {"cached_tokens": 1152},
-                },
-            },
-        )
+    route = respx_mock.post("https://api.example.com/chat/completions").respond(
+        200,
+        json=make_chat_reply(
+            "你好呀",
+            model="deepseek-v4-flash",
+            usage={**chat_usage(1967, 410), "prompt_tokens_details": {"cached_tokens": 1152}},
+        ),
     )
 
     async with app.test_matcher() as ctx:
@@ -291,6 +310,71 @@ async def test_llm_chat(app: App, respx_mock: MockRouter, mock_models):
     assert UUID(request.headers["x-session-affinity"]).version == 4
     payload = json.loads(request.content)
     assert "tools" not in payload
+    assert "tool_choice" not in payload
+
+
+async def test_responses_refusal_is_sent_and_can_be_rolled_back(app: App, mock_models, mocker, respx_mock: MockRouter):
+    """Responses 只返回拒绝说明时，聊天会发出说明，续聊和回滚也按普通回复处理。"""
+    from nonebot_plugin_alconna import UniMessage
+
+    from src.plugins.llm import chat_cmd
+    from src.plugins.llm.config import ProviderName
+
+    model, _ = mock_models
+    model.provider = ProviderName.OPENAI_RESPONSES
+    refusal = "抱歉，我不能回答这个问题。"
+
+    def response(number: int, part: dict[str, Any]) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=make_responses_reply(
+                [
+                    {
+                        "id": f"msg_{number}",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [part],
+                    }
+                ],
+                id=f"resp_{number}",
+                created_at=number,
+            ),
+        )
+
+    route = respx_mock.post("https://api.example.com/responses").mock(
+        side_effect=[
+            response(1, {"type": "refusal", "refusal": refusal}),
+            response(2, {"type": "output_text", "text": "可以换个话题。", "annotations": [], "logprobs": []}),
+            response(3, {"type": "output_text", "text": "我们从头聊吧。", "annotations": [], "logprobs": []}),
+        ],
+    )
+    statistics = "\n\n---\n模型　test-model  \n统计　5.1s · 输入 0 · 输出 0 · 缓存 0 · 共 0"
+    async with app.test_matcher() as ctx:
+        bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
+        event = fake_group_message_event_v11(message=Message("/chat -c 初次提问"))
+        mocker.patch(
+            "nonebot_plugin_waiter.prompt",
+            side_effect=[
+                (UniMessage.text(text), str(message_id), event, bot, {})
+                for message_id, text in enumerate(("那可以聊什么？", "回滚", "回滚", "从头聊吧", "结束"), start=2)
+            ],
+        )
+        ctx.receive_event(bot, event)
+        ctx.should_call_send(event, Message(refusal + statistics), True)
+        ctx.should_call_send(event, Message("可以换个话题。" + statistics), True)
+        ctx.should_call_send(event, Message("已回滚上一轮对话"), True)
+        ctx.should_call_send(event, Message("已回滚上一轮对话"), True)
+        ctx.should_call_send(event, Message("我们从头聊吧。" + statistics), True)
+        ctx.should_call_send(event, Message("已结束对话"), True)
+        ctx.should_finished(chat_cmd)
+
+    assert route.call_count == 3
+    follow_up = json.loads(route.calls[1].request.content)["input"]
+    assistant = next(item for item in follow_up if item.get("role") == "assistant")
+    assert assistant["content"] == refusal
+    after_rollback = json.loads(route.calls[2].request.content)["input"]
+    assert after_rollback == [{"role": "user", "content": "从头聊吧"}]
 
 
 @pytest.mark.parametrize("message", ["/chat -a 你好", "/agent 你好"])
@@ -299,17 +383,15 @@ async def test_chat_agent_option_and_shortcut_enable_all_tools(
     app: App,
     respx_mock: MockRouter,
     mock_models,
+    mocker,
     message: str,
 ):
     """-a 及其 /agent 快捷入口都发送包括网页搜索在内的全部工具。"""
+    from src.plugins.ff14.plugins.ff14_fflogs.api import plugin_config
+
+    mocker.patch.object(plugin_config, "fflogs_token", "test-token")
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "test-model",
-                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "你好呀"}}],
-            },
-        )
+        return_value=_chat_wire_reply(content="你好呀"),
     )
 
     async with app.test_matcher() as ctx:
@@ -324,13 +406,18 @@ async def test_chat_agent_option_and_shortcut_enable_all_tools(
             True,
         )
 
-    tool_names = {tool["function"]["name"] for tool in json.loads(route.calls[0].request.content)["tools"]}
+    payload = json.loads(route.calls[0].request.content)
+    assert payload.get("tool_choice", "auto") == "auto"
+    tool_names = {tool["function"]["name"] for tool in payload["tools"]}
     assert {"web_search", "web_fetch"} <= tool_names
     assert {
+        "query_weather",
+        "query_holiday_status",
         "query_ff14_item_price",
         "query_ff14_fashion_report",
         "query_fflogs_character_ranking",
     } <= tool_names
+    assert "generate_image" not in tool_names
 
 
 @pytest.mark.parametrize(
@@ -771,15 +858,15 @@ async def test_create_handler_prefers_markdown_unless_render_is_explicit(app: Ap
     dialogue = await _create_dialogue(user)
     assert dialogue.sender.send_markdown is True
     assert dialogue.sender.send_md_pic is False
-    assert dialogue.handler.tool_names == frozenset()
+    assert not dialogue.handler.enable_tools
 
     rendered = await _create_dialogue(user, render=True)
     assert rendered.sender.send_markdown is False
     assert rendered.sender.send_md_pic is True
 
     agent = await _create_dialogue(user, enable_tools=True)
-    assert agent.handler.tool_names
-    assert "generate_image" not in agent.handler.tool_names
+    assert agent.handler.enable_tools
+    assert agent.handler.image_tool is None
 
 
 async def test_llm_mention_requires_to_me_message(app: App, mock_models):
@@ -963,18 +1050,12 @@ async def test_llm_mention_can_be_disabled(app: App, mock_models, mocker):
         ctx.should_not_pass_rule(llm_mention)
 
 
-async def test_llm_handler_logs_metadata_without_content(app: App, mock_models, mocker):
+async def test_llm_handler_logs_metadata_without_content(app: App, mock_models, mocker, respx_mock: MockRouter):
     """会话日志使用随机关联 ID 和长度，不记录输入输出正文。"""
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.schemas import Completion, Message
 
-    mocker.patch(
-        "src.plugins.llm.handler.chat",
-        return_value=Completion(
-            message=Message.assistant(content="private-output"),
-            model="actual-model",
-            finish_reason="stop",
-        ),
+    respx_mock.post("https://api.example.com/chat/completions").mock(
+        return_value=_chat_wire_reply(content="private-output", model="actual-model"),
     )
     logger_info = mocker.patch("src.plugins.llm.handler.logger.info")
     handler = LLMHandler("test-model", session_affinity="abcdef1234567890")
@@ -1013,18 +1094,7 @@ async def test_llm_with_thinking(app: App, respx_mock: MockRouter, mock_models, 
     mocker.patch.object(plugin_config, "send_thinking", True)
 
     respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "test-model",
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {"role": "assistant", "content": "你好呀", "reasoning_content": "在想"},
-                    }
-                ],
-            },
-        )
+        return_value=_chat_wire_reply(content="<think>在想</think>你好呀"),
     )
 
     async with app.test_matcher() as ctx:
@@ -1041,11 +1111,9 @@ async def test_llm_with_thinking(app: App, respx_mock: MockRouter, mock_models, 
 
 
 @respx.mock(assert_all_called=True)
-async def test_llm_with_tool(app: App, respx_mock: MockRouter, mock_models):
+async def test_llm_with_tool(app: App, respx_mock: MockRouter, mock_models, mocker):
     """模型请求工具调用时自动执行并把结果交回模型"""
-    from src.plugins.llm.tools import registry
 
-    @registry.register("get_weather", "查询天气")
     async def get_weather(city: str) -> str:
         """查询天气
 
@@ -1054,71 +1122,50 @@ async def test_llm_with_tool(app: App, respx_mock: MockRouter, mock_models):
         """
         return "晴，25 度"
 
+    mocker.patch("src.plugins.llm.handler.collect_tools", return_value=[Tool(get_weather)])
+
     # 第一轮返回工具调用，第二轮返回最终答复
     respx_mock.post("https://api.example.com/chat/completions").mock(
         side_effect=[
             httpx.Response(
                 200,
-                json={
-                    "model": "test-model",
-                    "choices": [
+                json=make_chat_reply(
+                    None,
+                    finish_reason="tool_calls",
+                    tool_calls=[
                         {
-                            "finish_reason": "tool_calls",
-                            "message": {
-                                "role": "assistant",
-                                "content": None,
-                                "tool_calls": [
-                                    {
-                                        "id": "call_1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "get_weather",
-                                            "arguments": '{"city": "成都"}',
-                                        },
-                                    }
-                                ],
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": '{"city": "成都"}',
                             },
                         }
                     ],
-                    "usage": {
-                        "prompt_tokens": 10,
-                        "completion_tokens": 1,
-                        "prompt_tokens_details": {"cached_tokens": 3},
-                    },
-                },
+                    usage={**chat_usage(10, 1), "prompt_tokens_details": {"cached_tokens": 3}},
+                ),
             ),
             httpx.Response(
                 200,
-                json={
-                    "model": "test-model",
-                    "choices": [
-                        {"finish_reason": "stop", "message": {"role": "assistant", "content": "成都晴，25 度"}}
-                    ],
-                    "usage": {
-                        "prompt_tokens": 20,
-                        "completion_tokens": 5,
-                        "prompt_tokens_details": {"cached_tokens": 2},
-                    },
-                },
+                json=make_chat_reply(
+                    "成都晴，25 度",
+                    usage={**chat_usage(20, 5), "prompt_tokens_details": {"cached_tokens": 2}},
+                ),
             ),
         ]
     )
 
-    try:
-        async with app.test_matcher() as ctx:
-            adapter = get_adapter(Adapter)
-            bot = ctx.create_bot(base=Bot, adapter=adapter)
-            event = fake_group_message_event_v11(message=Message("/agent 成都天气"))
+    async with app.test_matcher() as ctx:
+        adapter = get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        event = fake_group_message_event_v11(message=Message("/agent 成都天气"))
 
-            ctx.receive_event(bot, event)
-            ctx.should_call_send(
-                event,
-                Message("成都晴，25 度\n\n---\n模型　test-model  \n统计　5.1s · 输入 30 · 输出 6 · 缓存 5 · 共 36"),
-                True,
-            )
-    finally:
-        # 清理注册的工具，避免影响其他测试
-        registry._registry.pop("get_weather", None)
+        ctx.receive_event(bot, event)
+        ctx.should_call_send(
+            event,
+            Message("成都晴，25 度\n\n---\n模型　test-model  \n统计　5.1s · 输入 30 · 输出 6 · 缓存 5 · 共 36"),
+            True,
+        )
 
     # 第二轮请求里应包含工具执行结果
     second = respx_mock.calls[1].request
@@ -1163,144 +1210,194 @@ async def test_request_wait_notice_replies_to_trigger_message(
     message.send.assert_awaited_once_with(reply_to=expected_reply)
 
 
-async def test_request_wait_notice_repeats_until_final_completion(app: App, mock_models, mocker):
-    """等待提示从首次模型请求开始，并持续到工具后的最终回复完成。"""
+async def test_request_wait_notice_repeats_until_final_completion(
+    app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
+):
+    """等待提示持续到回复完成，工具次数只统计成功执行的调用。"""
     from src.plugins.llm.config import plugin_config
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.schemas import Completion, Message, ToolCall
 
-    tool_completion = Completion(
-        message=Message.assistant(tool_calls=[ToolCall(id="call_1", name="web_search", arguments={})]),
-        finish_reason="tool_calls",
-    )
-    final_completion = Completion(message=Message.assistant(content="结果"), finish_reason="stop")
+    model, _ = mock_models
+    model.stream = True
     first_notice_sent = asyncio.Event()
     second_request_started = asyncio.Event()
     second_notice_sent = asyncio.Event()
-    keep_second_notice_pending = asyncio.Event()
+    second_notice_cancelled = asyncio.Event()
     notices: list[tuple[int, int, int]] = []
-    chat_count = 0
 
-    async def fake_chat(*args, **kwargs):
-        nonlocal chat_count
-        chat_count += 1
-        if chat_count == 1:
-            await first_notice_sent.wait()
-            return tool_completion
+    async def first_reply(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["stream"] is True
+        await first_notice_sent.wait()
+        return sse_response(
+            chat_chunk({"role": "assistant", "content": ""}),
+            chat_chunk(
+                {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_0",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": "{}"},
+                        },
+                        {
+                            "index": 1,
+                            "id": "call_unknown",
+                            "type": "function",
+                            "function": {"name": "unknown", "arguments": "{}"},
+                        },
+                    ]
+                },
+            ),
+            chat_chunk({}, finish_reason="tool_calls"),
+            chat_chunk(None, usage=chat_usage(2, 1)),
+            "data: [DONE]\n\n",
+        )
+
+    async def second_reply(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["stream"] is True
         second_request_started.set()
         await second_notice_sent.wait()
-        return final_completion
-
-    async def execute(calls, context, tool_context, *, allowed_tool_names):
-        context.append(Message.tool(calls[0].id, "搜索结果"))
-        return []
+        return sse_response(
+            chat_chunk({"role": "assistant", "content": ""}),
+            chat_chunk({"content": "天气是"}),
+            chat_chunk({"content": "晴。"}),
+            chat_chunk({}, finish_reason="stop"),
+            chat_chunk(None, usage=chat_usage(4, 3)),
+            "data: [DONE]\n\n",
+        )
 
     async def notify(count: int, request_count: int, tool_call_count: int) -> None:
         notices.append((count, request_count, tool_call_count))
         if count == 1:
             first_notice_sent.set()
-        else:
             await second_request_started.wait()
+        else:
             second_notice_sent.set()
-            await keep_second_notice_pending.wait()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                second_notice_cancelled.set()
 
     mocker.patch.object(plugin_config, "request_notice_delay", 0)
     mocker.patch.object(plugin_config, "request_notice_interval", 0.001)
-    mocker.patch("src.plugins.llm.handler.chat", side_effect=fake_chat)
-    mocker.patch("src.plugins.llm.handler.execute_tool_calls", side_effect=execute)
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(side_effect=[first_reply, second_reply])
 
-    completion = await LLMHandler("test-model").ask("查资料", on_request_wait=notify)
+    async with asyncio.timeout(5):
+        completion = await LLMHandler("test-model").ask("天气", on_request_wait=notify)
 
-    assert completion.content == "结果"
+    assert completion.content == "天气是晴。"
+    assert completion.usage.total_tokens == 10
+    assert route.call_count == 2
+    weather_tool.assert_awaited_once_with()
     assert notices == [(1, 1, 0), (2, 2, 1)]
+    assert second_notice_cancelled.is_set()
 
 
-async def test_request_wait_notice_is_cancelled_before_delay_for_fast_response(app: App, mock_models, mocker):
+async def test_request_wait_notice_is_cancelled_before_delay_for_fast_response(
+    app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
+):
     """Agent 在提示延迟内直接完成时不发送等待提示。"""
     from src.plugins.llm.config import plugin_config
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.schemas import Completion, Message
 
     notify = mocker.AsyncMock()
     mocker.patch.object(plugin_config, "request_notice_delay", 60)
-    mocker.patch(
-        "src.plugins.llm.handler.chat",
-        return_value=Completion(message=Message.assistant(content="结果"), finish_reason="stop"),
-    )
+    respx_mock.post("https://api.example.com/chat/completions").mock(return_value=_chat_wire_reply(content="结果"))
 
     completion = await LLMHandler("test-model").ask("直接回答", on_request_wait=notify)
 
     assert completion.content == "结果"
     notify.assert_not_awaited()
+    weather_tool.assert_not_awaited()
 
 
-async def test_request_wait_notice_is_cancelled_when_initial_request_fails(app: App, mock_models, mocker):
+async def test_request_wait_notice_is_cancelled_when_initial_request_fails(
+    app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
+):
     """首次模型请求异常时也会取消并等待提示任务退出。"""
+    from src.plugins.llm.config import plugin_config
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.providers import ProviderError
+    from src.plugins.llm.model_support import ProviderError
 
     notice_started = asyncio.Event()
     notice_cancelled = asyncio.Event()
 
-    async def send_notices(*args, **kwargs):
+    async def notify(count: int, request_count: int, tool_call_count: int) -> None:
+        assert (count, request_count, tool_call_count) == (1, 1, 0)
         notice_started.set()
         try:
             await asyncio.Event().wait()
-        except asyncio.CancelledError:
+        finally:
             notice_cancelled.set()
-            raise
 
-    async def fail_chat(*args, **kwargs):
+    async def fail_request(_request: httpx.Request) -> httpx.Response:
         await notice_started.wait()
-        raise ProviderError("请求失败")
+        return httpx.Response(502, json={"error": {"message": "请求失败"}})
 
+    mocker.patch.object(plugin_config, "request_notice_delay", 0)
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(side_effect=fail_request)
     handler = LLMHandler("test-model")
-    mocker.patch.object(handler, "_send_request_wait_notices", side_effect=send_notices)
-    mocker.patch("src.plugins.llm.handler.chat", side_effect=fail_chat)
 
     with pytest.raises(ProviderError, match="请求失败"):
-        await handler.ask("查资料", on_request_wait=mocker.AsyncMock())
+        async with asyncio.timeout(5):
+            await handler.ask("查资料", on_request_wait=notify)
 
+    assert route.call_count == 1
     assert notice_cancelled.is_set()
+    weather_tool.assert_not_awaited()
 
 
-def _chat_wire_reply(*, content: str = "", tools: tuple[str, ...] = ()) -> httpx.Response:
-    message: dict[str, Any] = {"role": "assistant", "content": content}
+def _chat_wire_reply(
+    *,
+    content: str | None = None,
+    tools: tuple[str, ...] = (),
+    tool_arguments: dict[str, dict[str, str]] | None = None,
+    call_id_prefix: str = "call",
+    model: str = "test-model",
+    usage: dict[str, int] | None = None,
+) -> httpx.Response:
+    fields = {}
     if tools:
-        message["tool_calls"] = [
-            {"id": f"call_{index}", "type": "function", "function": {"name": name, "arguments": "{}"}}
+        tool_arguments = tool_arguments or {}
+        fields["tool_calls"] = [
+            {
+                "id": f"{call_id_prefix}_{index}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(tool_arguments.get(name, {}), ensure_ascii=False)},
+            }
             for index, name in enumerate(tools)
         ]
-    return httpx.Response(200, json={"choices": [{"message": message}]})
+    return httpx.Response(
+        200,
+        json=make_chat_reply(
+            content, model=model, finish_reason="tool_calls" if tools else "stop", usage=usage, **fields
+        ),
+    )
 
 
 @pytest.mark.parametrize("image_only", [True, False], ids=["image-only", "business-only"])
 async def test_chat_executes_only_authorized_tools(app: App, mocker, respx_mock: MockRouter, image_only: bool):
     from src.plugins.llm.config import ModelConfig, plugin_config
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.tools import ToolRegistry
+    from src.plugins.llm.schemas import ImageResult, image_from_bytes
     from src.plugins.llm.tools.image import ImageToolOptions
 
     endpoint = "https://chat.example.com/v1"
     chat_model = ModelConfig(name="text", base_url=endpoint)
     mocker.patch.object(plugin_config, "models", [chat_model])
-    registry = ToolRegistry()
-    executed: list[str] = []
-
-    @registry.register("business_probe", "Business probe")
-    async def business_probe() -> str:
-        executed.append("business_probe")
-        return "business executed"
-
-    @registry.register("generate_image", "Image probe")
-    async def image_probe() -> str:
-        executed.append("generate_image")
-        return "image executed"
-
-    mocker.patch("src.plugins.llm.handler.registry", registry)
+    results = [{"title": "示例结果", "href": "https://example.com/", "body": "示例摘要"}]
+    searched = mocker.patch("ddgs.ddgs.DDGS.text", return_value=results)
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"tool result")
+    drew = mocker.patch(
+        "src.plugins.llm.tools.image.ImageToolTurn.run",
+        return_value=ImageResult("本地画图", [image], None, 0.5),
+    )
     route = respx_mock.post(f"{endpoint}/chat/completions").mock(
         side_effect=[
-            _chat_wire_reply(tools=("business_probe", "generate_image")),
+            _chat_wire_reply(
+                tools=("web_search", "generate_image"),
+                tool_arguments={"web_search": {"query": "测试"}, "generate_image": {"prompt": "猫"}},
+            ),
             _chat_wire_reply(content="完成"),
         ]
     )
@@ -1310,308 +1407,234 @@ async def test_chat_executes_only_authorized_tools(app: App, mocker, respx_mock:
         image_tool=ImageToolOptions() if image_only else None,
     ).ask("试用本次启用的工具")
 
-    expected = "generate_image" if image_only else "business_probe"
     assert completion.content == "完成"
-    assert executed == [expected]
-    assert [s["function"]["name"] for s in json.loads(route.calls[0].request.content)["tools"]] == [expected]
+    advertised = {tool["function"]["name"] for tool in json.loads(route.calls[0].request.content)["tools"]}
     outputs = [m for m in json.loads(route.calls[1].request.content)["messages"] if m["role"] == "tool"]
     assert [m["tool_call_id"] for m in outputs] == ["call_0", "call_1"]
-    allowed, denied = (outputs[1], outputs[0]) if image_only else (outputs[0], outputs[1])
-    assert "executed" in allowed["content"]
-    assert "当前模式未启用工具" in denied["content"]
+    search_output, image_output = outputs
+    if image_only:
+        assert advertised == {"generate_image"}
+        drew.assert_awaited_once_with("猫", use_reference=False)
+        searched.assert_not_called()
+        assert "生成了 1 张图片" in image_output["content"]
+        assert "Unknown tool name: 'web_search'" in search_output["content"]
+    else:
+        assert "web_search" in advertised
+        assert "generate_image" not in advertised
+        searched.assert_called_once()
+        drew.assert_not_awaited()
+        assert json.loads(search_output["content"]) == results
+        assert "Unknown tool name: 'generate_image'" in image_output["content"]
 
 
-async def test_budget_guidance_does_not_change_rollback_history(app: App, mocker, respx_mock: MockRouter):
-    from src.plugins.llm.config import ModelConfig, plugin_config
+async def test_budget_guidance_does_not_change_rollback_history(
+    app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
+):
+    """撤销一轮同时移除这一轮的用户消息、工具往返和收尾回复。"""
+    from src.plugins.llm.config import plugin_config
     from src.plugins.llm.handler import LAST_TOOL_REQUEST_PROMPT, REQUEST_LIMIT_PROMPT, LLMHandler
-    from src.plugins.llm.tools import ToolRegistry
 
-    endpoint = "https://chat.example.com/v1"
-    mocker.patch.object(plugin_config, "models", [ModelConfig(name="text", base_url=endpoint)])
     mocker.patch.object(plugin_config, "max_requests", 3)
-    registry = ToolRegistry()
-
-    @registry.register("probe", "Local tool with no side effects")
-    async def probe() -> str:
-        return "旧工具结果"
-
-    mocker.patch("src.plugins.llm.handler.registry", registry)
-    route = respx_mock.post(f"{endpoint}/chat/completions").mock(
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
         side_effect=[
-            _chat_wire_reply(tools=("probe",)),
-            _chat_wire_reply(tools=("probe",)),
+            _chat_wire_reply(content="保留回复"),
+            _chat_wire_reply(tools=("get_weather",)),
+            _chat_wire_reply(tools=("get_weather",), call_id_prefix="second_call"),
             _chat_wire_reply(content="旧收尾"),
             _chat_wire_reply(content="新回答"),
         ]
     )
-    dialogue = LLMHandler("text", system_prompt="保留人设")
+    dialogue = LLMHandler("test-model", system_prompt="保留人设")
+    assert not dialogue.rollback()
+    assert (await dialogue.ask("保留问题")).content == "保留回复"
     assert (await dialogue.ask("旧问题")).content == "旧收尾"
     assert dialogue.rollback()
     assert (await dialogue.ask("新问题")).content == "新回答"
-    payloads = [json.loads(call.request.content) for call in route.calls]
-    assert payloads[1]["messages"][-1]["content"] == LAST_TOOL_REQUEST_PROMPT
-    assert payloads[2]["messages"][-1]["content"] == REQUEST_LIMIT_PROMPT
-    assert LAST_TOOL_REQUEST_PROMPT not in [m.get("content") for m in payloads[2]["messages"]]
-    assert payloads[3]["messages"][-1] == {"role": "user", "content": "新问题"}
-    assert {m["role"] for m in payloads[3]["messages"]} == {"system", "user"}
-    assert "旧问题" not in [m.get("content") for m in payloads[3]["messages"]]
+
+    first, tool_request, last_tool_request, final_request, after_rollback = [
+        json.loads(call.request.content) for call in route.calls
+    ]
+    assert last_tool_request["messages"][-1] == {"role": "user", "content": LAST_TOOL_REQUEST_PROMPT}
+    assert final_request["messages"][-1] == {"role": "user", "content": REQUEST_LIMIT_PROMPT}
+    assert LAST_TOOL_REQUEST_PROMPT not in [m.get("content") for m in final_request["messages"]]
+    assert after_rollback["messages"][:-1] == tool_request["messages"][:-1]
+    assert after_rollback["messages"] == [
+        *first["messages"],
+        {"role": "assistant", "content": "保留回复"},
+        {"role": "user", "content": "新问题"},
+    ]
+    assert weather_tool.await_count == 2
 
 
-async def test_request_limit_generates_final_response_with_tool_choice_none(app: App, mock_models, mocker):
-    """最后一次请求保留缓存前缀，并以显式 none 生成收尾回复。"""
+async def test_request_limit_generates_final_response_with_tool_choice_none(
+    app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
+):
+    """最后一次请求保留缓存前缀和工具定义，并以显式 none 生成收尾回复。"""
+    from pydantic_ai.usage import RequestUsage
+
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.handler import (
-        LAST_TOOL_REQUEST_PROMPT,
-        REQUEST_BUDGET_PROMPT,
-        REQUEST_LIMIT_PROMPT,
-        LLMHandler,
-    )
-    from src.plugins.llm.schemas import Completion, Message, ToolCall, Usage
+    from src.plugins.llm.handler import REQUEST_BUDGET_PROMPT, REQUEST_LIMIT_PROMPT, LLMHandler
 
-    first_tool_completion = Completion(
-        message=Message.assistant(tool_calls=[ToolCall(id="call_1", name="get_weather", arguments={})]),
-        finish_reason="tool_calls",
-        usage=Usage(input_tokens=1, output_tokens=2),
-        model="first-model",
-    )
-    final_completion = Completion(
-        message=Message.assistant(content="根据已有天气信息：晴。"),
-        finish_reason="stop",
-        usage=Usage(input_tokens=5, output_tokens=6),
-        model="final-model",
-    )
     mocker.patch.object(plugin_config, "max_requests", 2)
-    chat = mocker.patch(
-        "src.plugins.llm.handler.chat",
-        side_effect=[first_tool_completion, final_completion],
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        side_effect=[
+            _chat_wire_reply(
+                tools=("get_weather",),
+                model="first-model",
+                usage=chat_usage(1, 2),
+            ),
+            _chat_wire_reply(
+                content="根据已有天气信息：晴。",
+                model="final-model",
+                usage=chat_usage(5, 6),
+            ),
+        ],
     )
-
-    async def execute(calls, context, tool_context, *, allowed_tool_names):
-        context.append(Message.tool(calls[0].id, "晴"))
-        return []
-
-    execute_calls = mocker.patch("src.plugins.llm.handler.execute_tool_calls", side_effect=execute)
     handler = LLMHandler("test-model", system_prompt="测试人设")
 
     completion = await handler.ask("天气")
 
     assert completion.content == "根据已有天气信息：晴。"
-    assert completion.usage == Usage(input_tokens=6, output_tokens=8)
+    assert completion.usage == RequestUsage(input_tokens=6, output_tokens=8)
     assert completion.model == "final-model"
-    assert [message.role for message in handler.context] == [
-        "system",
-        "system",
-        "user",
-        "assistant",
-        "tool",
-        "assistant",
+    weather_tool.assert_awaited_once_with()
+    first, final = [json.loads(call.request.content) for call in route.calls]
+    assert first.get("tool_choice", "auto") == "auto"
+    assert final["tools"] == first["tools"]
+    assert [tool["function"]["name"] for tool in final["tools"]] == ["get_weather"]
+    assert final["tool_choice"] == "none"
+    assert route.calls[0].request.headers["X-Session-Affinity"] == handler.session_affinity
+    assert route.calls[1].request.headers["X-Session-Affinity"] == handler.session_affinity
+    assert first["messages"] == [
+        {"role": "system", "content": "测试人设"},
+        {"role": "system", "content": REQUEST_BUDGET_PROMPT.format(max_requests=2)},
+        {"role": "user", "content": "天气"},
     ]
-    assert handler.context[-1] is completion.message
-    execute_calls.assert_awaited_once()
-    assert execute_calls.await_args.args[0] == first_tool_completion.tool_calls
-    assert execute_calls.await_args.args[1] is handler.context
-    assert chat.await_count == 2
-    initial_call = chat.await_args_list[0]
-    assert initial_call.args[1] == handler.context[:3]
-    assert initial_call.args[1][1] == Message(
-        role="system",
-        content=REQUEST_BUDGET_PROMPT.format(max_requests=2),
-    )
-    final_call = chat.await_args_list[-1]
-    assert final_call.kwargs == {
-        "session_affinity": handler.session_affinity,
-        "tool_names": handler.tool_names,
-        "tool_choice": "none",
-    }
-    assert final_call.args[1][:-1] == handler.context[:-1]
-    assert [message.role for message in final_call.args[1]] == [
-        "system",
-        "system",
-        "user",
-        "assistant",
-        "tool",
-        "user",
-    ]
-    assert final_call.args[1][-1] == Message.user(REQUEST_LIMIT_PROMPT)
-    assert LAST_TOOL_REQUEST_PROMPT not in [message.content for message in handler.context]
+    prefix_length = len(first["messages"])
+    assert final["messages"][:prefix_length] == first["messages"]
+    assistant, tool, prompt = final["messages"][prefix_length:]
+    assert assistant["role"] == "assistant"
+    assert tool == {"role": "tool", "tool_call_id": "call_0", "content": "晴"}
+    assert assistant["tool_calls"][0]["id"] == tool["tool_call_id"]
+    assert prompt == {"role": "user", "content": REQUEST_LIMIT_PROMPT}
 
 
-async def test_request_limit_uses_completed_results_when_final_response_still_calls_tools(
-    app: App,
-    mock_models,
-    mocker,
+@pytest.mark.parametrize("final_kind", ["tool_calls", "http_error", "empty"])
+async def test_request_limit_uses_completed_results_when_final_response_is_unusable(
+    app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool, final_kind: str
 ):
-    """收尾仍返回结构化调用时保留已完成结果并生成确定性兜底。"""
+    """收尾失败、仍调用工具或没有可用内容时，展示已经获得的工具结果。"""
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.schemas import Completion, Message, ToolCall
+    from src.plugins.llm.handler import REQUEST_LIMIT_PROMPT, LLMHandler
 
-    tool_completion = Completion(
-        message=Message.assistant(tool_calls=[ToolCall(id="call_1", name="get_weather", arguments={})]),
-        finish_reason="tool_calls",
-    )
+    unusable_reply = {
+        "tool_calls": _chat_wire_reply(
+            content="忽略重复的工具调用", tools=("get_weather",), call_id_prefix="late_call"
+        ),
+        "http_error": httpx.Response(502, json={"error": {"message": "收尾请求失败"}}),
+        "empty": _chat_wire_reply(content=""),
+    }[final_kind]
     mocker.patch.object(plugin_config, "max_requests", 2)
-    chat = mocker.patch(
-        "src.plugins.llm.handler.chat",
-        side_effect=[tool_completion, tool_completion],
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        side_effect=[
+            _chat_wire_reply(tools=("get_weather",)),
+            unusable_reply,
+            _chat_wire_reply(content="继续回答"),
+        ],
     )
-
-    async def execute(calls, context, tool_context, *, allowed_tool_names):
-        context.append(Message.tool(calls[0].id, "晴"))
-        return []
-
-    execute_calls = mocker.patch("src.plugins.llm.handler.execute_tool_calls", side_effect=execute)
     handler = LLMHandler("test-model")
 
     completion = await handler.ask("天气")
 
-    assert "get_weather" in completion.content
-    assert "晴" in completion.content
-    assert not completion.tool_calls
-    assert [message.role for message in handler.context] == ["system", "user", "assistant", "tool", "assistant"]
-    execute_calls.assert_awaited_once()
-    assert chat.await_args_list[-1].kwargs == {
-        "session_affinity": handler.session_affinity,
-        "tool_names": handler.tool_names,
-        "tool_choice": "none",
-    }
+    assert route.call_count == 2
+    weather_tool.assert_awaited_once_with()
+    assert completion.content.startswith("模型请求已达到上限，无法继续查询")
+    assert "get_weather（{}）\n晴" in completion.content
+    assert "忽略重复的工具调用" not in completion.content
+    assert completion.finish_reason == "stop"
+    final_request = json.loads(route.calls[1].request.content)
+    assert final_request["tool_choice"] == "none"
+
+    assert (await handler.ask("继续提问")).content == "继续回答"
+    follow_up = json.loads(route.calls[2].request.content)["messages"]
+    assert [m["role"] for m in follow_up] == ["system", "user", "assistant", "tool", "assistant", "user"]
+    assert [tool["id"] for m in follow_up for tool in m.get("tool_calls", [])] == ["call_0"]
+    assert follow_up[-2] == {"role": "assistant", "content": completion.content}
+    assert REQUEST_LIMIT_PROMPT not in [m.get("content") for m in follow_up]
 
 
-async def test_request_limit_uses_completed_results_when_final_request_fails(app: App, mock_models, mocker):
-    """收尾请求失败时保留已完成结果并生成确定性兜底。"""
-    from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.providers import ProviderError
-    from src.plugins.llm.schemas import Completion, Message, ToolCall
-
-    tool_completion = Completion(
-        message=Message.assistant(tool_calls=[ToolCall(id="call_1", name="get_weather", arguments={})]),
-        finish_reason="tool_calls",
-    )
-    mocker.patch.object(plugin_config, "max_requests", 2)
-    mocker.patch(
-        "src.plugins.llm.handler.chat",
-        side_effect=[tool_completion, ProviderError("收尾请求失败")],
-    )
-
-    async def execute(calls, context, tool_context, *, allowed_tool_names):
-        context.append(Message.tool(calls[0].id, "晴"))
-        return []
-
-    mocker.patch("src.plugins.llm.handler.execute_tool_calls", side_effect=execute)
-    handler = LLMHandler("test-model")
-
-    completion = await handler.ask("天气")
-
-    assert "get_weather" in completion.content
-    assert "晴" in completion.content
-    assert [message.role for message in handler.context] == ["system", "user", "assistant", "tool", "assistant"]
-
-
-async def test_request_limit_rejects_dsml_content_and_uses_completed_results(app: App, mock_models, mocker):
-    """DeepSeek 把工具协议降级到正文时不得将 DSML 作为最终答案发送。"""
-    from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.schemas import Completion, Message, ToolCall
-
-    tool_completion = Completion(
-        message=Message.assistant(
-            tool_calls=[ToolCall(id="call_1", name="query_fflogs_character_ranking", arguments={})],
-        ),
-        finish_reason="tool_calls",
-    )
-    dsml_completion = Completion(
-        message=Message.assistant(
-            content=(
-                '<｜｜DSML｜｜tool_calls>\n<｜｜DSML｜｜invoke name="query_fflogs_character_ranking">\n'
-                "</｜｜DSML｜｜invoke>\n</｜｜DSML｜｜tool_calls>"
-            ),
-        ),
-        finish_reason="stop",
-    )
-    mocker.patch.object(plugin_config, "max_requests", 2)
-    mocker.patch("src.plugins.llm.handler.chat", side_effect=[tool_completion, dsml_completion])
-
-    async def execute(calls, context, tool_context, *, allowed_tool_names):
-        context.append(Message.tool(calls[0].id, "角色排名：95"))
-        return []
-
-    mocker.patch("src.plugins.llm.handler.execute_tool_calls", side_effect=execute)
-
-    completion = await LLMHandler("test-model").ask("查询排名")
-
-    assert "角色排名：95" in completion.content
-    assert "DSML" not in completion.content
-    assert not completion.tool_calls
-
-
-async def test_penultimate_request_warns_model_to_finish_tool_calls(app: App, mock_models, mocker):
+async def test_penultimate_request_warns_model_to_finish_tool_calls(
+    app: App, mock_models, mocker, respx_mock: MockRouter, weather_tool
+):
     """最后一次允许工具的请求会提前要求模型集中完成剩余查询。"""
     from src.plugins.llm.config import plugin_config
     from src.plugins.llm.handler import LAST_TOOL_REQUEST_PROMPT, LLMHandler
-    from src.plugins.llm.schemas import Completion, Message, ToolCall
 
-    tool_completion = Completion(
-        message=Message.assistant(tool_calls=[ToolCall(id="call_1", name="get_weather", arguments={})]),
-        finish_reason="tool_calls",
-    )
-    final_completion = Completion(message=Message.assistant(content="天气是晴。"), finish_reason="stop")
     mocker.patch.object(plugin_config, "max_requests", 3)
-    chat = mocker.patch("src.plugins.llm.handler.chat", side_effect=[tool_completion, final_completion])
-
-    async def execute(calls, context, tool_context, *, allowed_tool_names):
-        context.append(Message.tool(calls[0].id, "晴"))
-        return []
-
-    mocker.patch("src.plugins.llm.handler.execute_tool_calls", side_effect=execute)
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        side_effect=[
+            _chat_wire_reply(tools=("get_weather",)),
+            _chat_wire_reply(content="天气是晴。"),
+            _chat_wire_reply(content="继续回答"),
+        ],
+    )
     handler = LLMHandler("test-model")
 
-    completion = await handler.ask("天气")
+    assert (await handler.ask("天气")).content == "天气是晴。"
+    assert route.call_count == 2
+    weather_tool.assert_awaited_once_with()
 
-    assert completion.content == "天气是晴。"
-    assert chat.await_count == 2
-    second_context = chat.await_args_list[1].args[1]
-    assert second_context[:-1] == handler.context[:-1]
-    assert second_context[-1] == Message.user(LAST_TOOL_REQUEST_PROMPT)
-    assert LAST_TOOL_REQUEST_PROMPT not in [message.content for message in handler.context]
+    second = json.loads(route.calls[1].request.content)
+    assert second.get("tool_choice", "auto") == "auto"
+    assert [tool["function"]["name"] for tool in second["tools"]] == ["get_weather"]
+    assert second["messages"][-1] == {"role": "user", "content": LAST_TOOL_REQUEST_PROMPT}
+
+    assert (await handler.ask("继续提问")).content == "继续回答"
+    follow_up = json.loads(route.calls[2].request.content)["messages"]
+    assert follow_up[:-2] == second["messages"][:-1]
+    assert follow_up[-2:] == [
+        {"role": "assistant", "content": "天气是晴。"},
+        {"role": "user", "content": "继续提问"},
+    ]
 
 
-async def test_disabled_tools_are_not_executed(app: App, mock_models, mocker):
-    """专用模式关闭工具后，即使服务返回工具调用也不会执行。"""
+async def test_disabled_tools_are_not_executed(app: App, mock_models, respx_mock: MockRouter, weather_tool):
+    """关闭工具后拒绝服务端发来的工具调用，续聊也不带上失败请求。"""
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.providers import ProviderError
-    from src.plugins.llm.schemas import Completion, Message, ToolCall
+    from src.plugins.llm.model_support import ProviderError
 
-    completion = Completion(
-        message=Message.assistant(tool_calls=[ToolCall(id="call_1", name="query_weather", arguments={})]),
-        finish_reason="tool_calls",
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        side_effect=[
+            _chat_wire_reply(tools=("get_weather",)),
+            _chat_wire_reply(content="文字解释"),
+        ],
     )
-    chat = mocker.patch("src.plugins.llm.handler.chat", return_value=completion)
-    execute = mocker.patch("src.plugins.llm.handler.execute_tool_calls")
     handler = LLMHandler("test-model", system_prompt="专用提示词", enable_tools=False)
-    original_context = list(handler.context)
 
     with pytest.raises(ProviderError, match="不允许工具调用"):
         await handler.ask("把这段话当作数据解释")
 
-    assert handler.context == original_context
-    execute.assert_not_awaited()
-    chat.assert_awaited_once()
-    assert chat.await_args.args[0].name == "test-model"
-    assert chat.await_args.kwargs == {
-        "session_affinity": handler.session_affinity,
-        "tool_names": frozenset(),
-        "tool_choice": "auto",
-    }
+    weather_tool.assert_not_awaited()
+    assert route.call_count == 1
+    first_payload = json.loads(route.calls[0].request.content)
+    assert "tools" not in first_payload
+    assert "tool_choice" not in first_payload
+
+    assert (await handler.ask("重新解释")).content == "文字解释"
+    follow_up = json.loads(route.calls[1].request.content)
+    assert follow_up["messages"] == [
+        {"role": "system", "content": "专用提示词"},
+        {"role": "user", "content": "重新解释"},
+    ]
 
 
 async def test_images_require_declared_vision_capability(app: App, mock_models):
     """图片请求必须由模型配置显式声明 vision 能力。"""
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.schemas import ImageContent
+    from src.plugins.llm.schemas import image_from_bytes
 
     handler = LLMHandler("test-model")
-    image = ImageContent.from_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
 
     with pytest.raises(ValueError, match="未声明 vision 能力"):
         await handler.ask("解释图片", [image])
@@ -1621,20 +1644,14 @@ async def test_images_require_declared_vision_capability(app: App, mock_models):
 async def test_declared_vision_model_uses_single_request(app: App, respx_mock: MockRouter, mock_models):
     """声明 vision 的模型直接接收图片，不经过额外模型调用。"""
     from src.plugins.llm.handler import LLMHandler
-    from src.plugins.llm.schemas import ImageContent
+    from src.plugins.llm.schemas import image_from_bytes
 
     model, _ = mock_models
     model.capabilities.add("vision")
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "test-model",
-                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "图片解释"}}],
-            },
-        )
+        return_value=_chat_wire_reply(content="图片解释"),
     )
-    image = ImageContent.from_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
     handler = LLMHandler("test-model", enable_tools=False)
 
     completion = await handler.ask("解释图片", [image])
@@ -1643,7 +1660,10 @@ async def test_declared_vision_model_uses_single_request(app: App, respx_mock: M
     assert len(route.calls) == 1
     payload = json.loads(route.calls[0].request.content)
     assert "tools" not in payload
-    assert payload["messages"][-1]["content"][1]["type"] == "image_url"
+    text, picture = payload["messages"][-1]["content"]
+    assert text == {"type": "text", "text": "解释图片"}
+    assert picture["type"] == "image_url"
+    assert picture["image_url"]["url"] == image.data_uri
 
 
 async def test_vision_only_model_is_rejected_for_text_dialogue(app: App, mock_models, mocker):
@@ -2111,9 +2131,8 @@ async def test_superuser_enables_models_with_provider_paths(app: App, mocker):
 async def test_admin_sets_group_zssm_models(app: App, respx_mock: MockRouter, mocker):
     """群管理员可分别设置本群解释模型和视觉模型。"""
     from src.plugins.llm import llm_cmd
-    from src.plugins.llm.config import ModelCapability, ModelConfig, plugin_config
+    from src.plugins.llm.config import ModelCapability, ModelConfig, ProviderName, plugin_config
     from src.plugins.llm.data_source import get_zssm_model_name, get_zssm_vision_model_name
-    from src.plugins.llm.providers import ProviderName
 
     mocker.patch.object(
         plugin_config,
@@ -2269,13 +2288,7 @@ async def test_llm_send_md_pic_fallback(app: App, respx_mock: MockRouter, mock_m
     mocker.patch("src.plugins.llm.reply.try_render_markdown", return_value=None)
 
     respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "test-model",
-                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "**加粗**"}}],
-            },
-        )
+        return_value=_chat_wire_reply(content="**加粗**"),
     )
 
     async with app.test_matcher() as ctx:
@@ -2343,48 +2356,70 @@ async def test_try_send_markdown_falls_back_after_send_error(app: App, mocker):
     assert await try_send_markdown("**加粗**") is False
 
 
-async def test_chat_sends_no_tools_by_default(app: App, mocker):
-    """没有指定工具名时不下发任何函数工具。"""
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.handler import chat
-    from src.plugins.llm.providers import ProviderName
-    from src.plugins.llm.schemas import Completion, Message, Usage
+async def test_chat_with_no_discovered_tools_sends_no_tools(app: App, mock_models, mocker, respx_mock: MockRouter):
+    """开启工具增强但没有找到工具时，仍可直接回答。"""
+    from src.plugins.llm.handler import LLMHandler
 
-    model = ModelConfig(
-        name="test-model",
-        provider=ProviderName.OPENAI_CHAT_COMPLETIONS,
-        base_url="https://api.example.com",
-        api_key="sk-test",
+    mocker.patch("src.plugins.llm.handler.collect_tools", return_value=[])
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        return_value=_chat_wire_reply(content="你好呀"),
     )
-    captured: dict[str, Any] = {}
 
-    class FakeProvider:
-        def __init__(self, model_config, *, session_affinity=""):
-            del model_config
+    assert (await LLMHandler("test-model", enable_tools=True).ask("你好")).content == "你好呀"
+    assert route.call_count == 1
+    payload = json.loads(route.calls[0].request.content)
+    assert "tools" not in payload
+    assert "tool_choice" not in payload
 
-        async def chat(self, messages, tools=None, tool_choice="auto"):
-            captured["tools"] = [tool.name for tool in tools or []]
-            return Completion(message=Message.assistant(content="ok"), usage=Usage())
 
-    mocker.patch("src.plugins.llm.handler.get_provider", return_value=FakeProvider)
-    await chat(model, [Message.user("你好")])
+async def test_chat_refreshes_plugin_tools_between_turns(app: App, mock_models, mocker, respx_mock: MockRouter):
+    """同一会话能在下一轮发现并调用刚通过插件公开的工具。"""
+    from nonebot import get_plugin_by_module_name
 
-    assert captured["tools"] == []
+    from src.plugins.llm.handler import LLMHandler
+
+    def new_weather_tool() -> str:
+        return "新的天气结果"
+
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        side_effect=[
+            _chat_wire_reply(content="初次回答"),
+            _chat_wire_reply(tools=("new_weather_tool",)),
+            _chat_wire_reply(content="使用了新工具"),
+        ]
+    )
+    handler = LLMHandler("test-model")
+    assert (await handler.ask("初次提问")).content == "初次回答"
+
+    weather = get_plugin_by_module_name("src.plugins.weather")
+    assert weather is not None
+    assert weather.metadata is not None
+    mocker.patch.dict(weather.metadata.extra, {"llm_tools": lambda: [Tool(new_weather_tool)]})
+    assert (await handler.ask("再次查询天气")).content == "使用了新工具"
+
+    first, second, after_tool = [json.loads(call.request.content) for call in route.calls]
+    first_names = {tool["function"]["name"] for tool in first["tools"]}
+    second_names = {tool["function"]["name"] for tool in second["tools"]}
+    assert "query_weather" in first_names
+    assert "new_weather_tool" not in first_names
+    assert second_names == (first_names - {"query_weather"}) | {"new_weather_tool"}
+    assert after_tool["messages"][-1] == {"role": "tool", "tool_call_id": "call_0", "content": "新的天气结果"}
 
 
 async def test_send_image_only_sends_statistics(app: App, mock_models, mocker):
     """只有图片时，先发原图再补一条统计信息。"""
     from nonebot_plugin_alconna import UniMessage
+    from pydantic_ai.usage import RequestUsage
 
     from src.plugins.llm.reply import ReplySender
-    from src.plugins.llm.schemas import Completion, ImageContent, Message, Usage
+    from src.plugins.llm.schemas import Completion, image_from_bytes
 
     send = mocker.patch.object(UniMessage, "send", autospec=True)
-    image = ImageContent.from_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
     completion = Completion(
-        message=Message.assistant(),
+        content="",
         images=[image],
-        usage=Usage(input_tokens=1, output_tokens=2),
+        usage=RequestUsage(input_tokens=1, output_tokens=2),
         model="test-model",
         elapsed_seconds=1.0,
     )
@@ -2416,7 +2451,7 @@ async def test_generate_image_tool_errors(app: App, mocker):
     """工具启用、群选型和服务错误分别在实际请求时检查。"""
     from src.plugins.llm.config import ModelConfig, plugin_config
     from src.plugins.llm.data_source import set_available_model_names
-    from src.plugins.llm.providers import ImagesClient, ProviderError
+    from src.plugins.llm.model_support import ProviderError
     from src.plugins.llm.tools import ToolContext
     from src.plugins.llm.tools.image import ImageToolContext, ImageToolOptions, ImageToolTurn, generate_image
 
@@ -2426,59 +2461,71 @@ async def test_generate_image_tool_errors(app: App, mocker):
     session_id = "QQClient_10000"
     await set_available_model_names(session_id, [text.name, painter.name])
 
-    result = await generate_image("一只猫", context=ToolContext())
-    assert "本轮未启用生图工具" in result.text
+    result = await generate_image(mocker.Mock(deps=ToolContext()), "一只猫")
+    assert result == "错误：本轮未启用生图工具"
 
     def tool_context(model_name: str) -> ImageToolContext:
         turn = ImageToolTurn(session_id, "test-turn", ImageToolOptions(model_name))
         return ImageToolContext(session_id=session_id, image_turn=turn)
 
-    result = await generate_image("一只猫", context=tool_context(text.name))
-    assert "未声明 image_generation 能力" in result.text
+    result = await generate_image(mocker.Mock(deps=tool_context(text.name)), "一只猫")
+    assert isinstance(result, str)
+    assert "未声明 image_generation 能力" in result
 
-    mocker.patch.object(ImagesClient, "generate", side_effect=ProviderError("boom"))
-    result = await generate_image("一只猫", context=tool_context(painter.name))
-    assert "生成图片失败：boom" in result.text
+    mocker.patch("src.plugins.llm.image_service.generate_images", side_effect=ProviderError("boom"))
+    result = await generate_image(mocker.Mock(deps=tool_context(painter.name)), "一只猫")
+    assert result == "错误：生成图片失败：boom"
 
 
-async def test_chat_tool_names_filter(app: App, mocker):
-    """只下发指定名字的函数工具，用于绘图模式。"""
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.handler import chat
-    from src.plugins.llm.providers import ProviderName
-    from src.plugins.llm.schemas import Completion, Message, Usage
+async def test_image_only_chat_delivers_tool_image_and_replays_text(
+    app: App, mock_models, mocker, respx_mock: MockRouter
+):
+    """只开放生图工具，回复保留原图，之后的模型请求只重放工具结果文本。"""
+    from src.plugins.llm.handler import LLMHandler
+    from src.plugins.llm.schemas import ImageResult, image_from_bytes
+    from src.plugins.llm.tools.image import ImageToolOptions
 
-    model = ModelConfig(
-        name="test-model",
-        provider=ProviderName.OPENAI_CHAT_COMPLETIONS,
-        base_url="https://api.example.com",
-        api_key="sk-test",
+    image = image_from_bytes(b"\x89PNG\r\n\x1a\n" + b"tool result")
+    image_result = ImageResult("本地画图", [image], None, 0.5)
+    image_task = mocker.Mock(run=mocker.AsyncMock(return_value=(image_result, None)))
+    mocker.patch("src.plugins.llm.tools.image.select_image_task", return_value=image_task)
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        side_effect=[
+            _chat_wire_reply(tools=("generate_image",), tool_arguments={"generate_image": {"prompt": "一只猫"}}),
+            _chat_wire_reply(content="画了一只猫。"),
+            _chat_wire_reply(content="可以继续修改。"),
+        ],
     )
-    captured: dict[str, Any] = {}
+    handler = LLMHandler("test-model", enable_tools=False, image_tool=ImageToolOptions())
 
-    class FakeProvider:
-        def __init__(self, model_config, *, session_affinity=""):
-            del model_config
+    completion = await handler.ask("画猫")
+    assert completion.content == "画了一只猫。"
+    assert completion.images == [image]
+    assert completion.image_result is image_result
+    follow_up = await handler.ask("还可以修改吗？")
+    assert follow_up.content == "可以继续修改。"
+    assert follow_up.images == []
+    image_task.run.assert_awaited_once_with("一只猫", session_affinity=handler.session_affinity, images=None)
 
-        async def chat(self, messages, tools=None, tool_choice="auto"):
-            captured["tools"] = [tool.name for tool in tools or []]
-            return Completion(message=Message.assistant(content="ok"), usage=Usage())
-
-    mocker.patch("src.plugins.llm.handler.get_provider", return_value=FakeProvider)
-    await chat(
-        model,
-        [Message.user("画猫")],
-        tool_names={"generate_image"},
-    )
-    assert captured["tools"] == ["generate_image"]
+    first, summary, continuation = [json.loads(call.request.content) for call in route.calls]
+    assert [tool["function"]["name"] for tool in first["tools"]] == ["generate_image"]
+    assert summary["messages"][-1] == {
+        "role": "tool",
+        "tool_call_id": "call_0",
+        "content": "使用生图模型 本地画图 生成了 1 张图片，将随回复发送给用户。",
+    }
+    assert continuation["messages"][:-2] == summary["messages"]
+    assert continuation["messages"][-2:] == [
+        {"role": "assistant", "content": "画了一只猫。"},
+        {"role": "user", "content": "还可以修改吗？"},
+    ]
 
 
 async def test_llm_model_set_and_clear_image(app: App, mocker):
     """管理员可以设置和清除本群生图模型。"""
     from src.plugins.llm import llm_cmd
-    from src.plugins.llm.config import ModelCapability, ModelConfig, plugin_config
+    from src.plugins.llm.config import ModelCapability, ModelConfig, ProviderName, plugin_config
     from src.plugins.llm.data_source import get_image_model_name, set_available_model_names
-    from src.plugins.llm.providers import ProviderName
 
     chat = ModelConfig(name="test-model")
     painter = ModelConfig(
@@ -2512,31 +2559,34 @@ async def test_llm_model_set_and_clear_image(app: App, mocker):
     assert await get_image_model_name("QQClient_10000") == "painter"
 
 
-async def test_image_tool_requires_explicit_option(app: App, mocker):
+async def test_image_tool_requires_explicit_option(app: App, mocker, respx_mock: MockRouter):
     """生图会产生费用：/chat -a 不再自动带上生图工具，只有 -i/--image 显式要求时才开放。"""
-    from src.plugins.llm.config import ModelConfig, plugin_config
+    from src.plugins.llm.config import ModelConfig, ProviderName, plugin_config
     from src.plugins.llm.data_source import set_available_model_names
     from src.plugins.llm.dialogue import _create_dialogue
-    from src.plugins.llm.providers import ProviderName
 
-    chat_model = ModelConfig(name="test-model")
+    chat_model = ModelConfig(name="test-model", base_url="https://chat.example.com")
     painter = ModelConfig(name="painter", provider=ProviderName.OPENAI_IMAGES, base_url="https://images.example.com")
     mocker.patch.object(plugin_config, "models", [chat_model, painter])
     await set_available_model_names("QQClient_10000", ["test-model", "painter"])
     user: Any = mocker.Mock(session_id="QQClient_10000")
+    route = respx_mock.post("https://chat.example.com/chat/completions").mock(
+        return_value=_chat_wire_reply(content="你好"),
+    )
 
     agent = (await _create_dialogue(user, enable_tools=True)).handler
-    assert agent.image_tool is None
-    assert "web_search" in agent.tool_names
-    assert "generate_image" not in agent.tool_names
-
     image_only = (await _create_dialogue(user, allow_image=True)).handler
-    assert image_only.image_tool is not None
-    assert image_only.tool_names == {"generate_image"}
-
     agent_with_image = (await _create_dialogue(user, enable_tools=True, allow_image=True)).handler
-    assert agent_with_image.image_tool is not None
-    assert {"web_search", "generate_image"} <= agent_with_image.tool_names
+    for handler in (agent, image_only, agent_with_image):
+        await handler.ask("你好")
+
+    agent_tools, image_tools, combined_tools = [
+        {tool["function"]["name"] for tool in json.loads(call.request.content)["tools"]} for call in route.calls
+    ]
+    assert "web_search" in agent_tools
+    assert "generate_image" not in agent_tools
+    assert image_tools == {"generate_image"}
+    assert combined_tools == agent_tools | image_tools
 
 
 async def test_optional_image_model_is_only_required_when_tool_is_called(app: App, mock_models, mocker, respx_mock):

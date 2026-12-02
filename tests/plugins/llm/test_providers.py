@@ -1,14 +1,36 @@
 """测试三种 API 格式的请求构造与响应解析"""
 
+from __future__ import annotations
+
+import base64
 import json
 import tomllib
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 import respx
-from nonebug import App
+from pydantic_ai.messages import (
+    BinaryContent,
+    FilePart,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ToolDefinition
 from respx import MockRouter
+
+if TYPE_CHECKING:
+    from nonebug import App
+    from pydantic_ai.messages import ModelMessage
+
+    from src.plugins.llm.config import ModelConfig
 
 PROJECT_VERSION = tomllib.loads((Path(__file__).parents[3] / "pyproject.toml").read_text(encoding="utf-8"))["project"][
     "version"
@@ -34,14 +56,241 @@ def make_config(provider: str, **kwargs):
     return ModelConfig(**defaults)
 
 
-def make_messages():
+def make_messages() -> list[ModelMessage]:
     """构造一段带 system 的对话"""
-    from src.plugins.llm.schemas import Message
-
     return [
-        Message(role="system", content="你是一个助手"),
-        Message.user("你好"),
+        ModelRequest([SystemPromptPart("你是一个助手"), UserPromptPart("你好")]),
     ]
+
+
+def weather_tool() -> ToolDefinition:
+    return ToolDefinition(
+        name="get_weather",
+        description="查询天气",
+        parameters_json_schema={"type": "object", "properties": {}},
+    )
+
+
+def weather_result(call_id: str, text: str = "晴") -> ModelRequest:
+    return ModelRequest([ToolReturnPart("get_weather", text, tool_call_id=call_id)])
+
+
+async def request_model(
+    config: ModelConfig,
+    messages: list[ModelMessage] | None = None,
+    *,
+    tools: list[ToolDefinition] | None = None,
+    settings: ModelSettings | None = None,
+    session_affinity: str = "",
+) -> ModelResponse:
+    from src.plugins.llm.model import open_model
+
+    async with open_model(config, session_affinity=session_affinity) as model:
+        return await model.request(
+            make_messages() if messages is None else messages,
+            settings,
+            ModelRequestParameters(function_tools=tools or []),
+        )
+
+
+def make_chat_reply(
+    content: str | None = "好",
+    *,
+    model: str = "test-model",
+    finish_reason: str = "stop",
+    usage: dict | None = None,
+    **message_fields,
+) -> dict:
+    return {
+        "id": "chatcmpl_test",
+        "object": "chat.completion",
+        "created": 1,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": finish_reason,
+                "message": {"role": "assistant", "content": content, **message_fields},
+            }
+        ],
+        "usage": usage,
+    }
+
+
+def chat_usage(prompt_tokens: int, completion_tokens: int) -> dict:
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+
+
+def make_responses_reply(output: list[dict] | None = None, *, status: str = "completed", **fields) -> dict:
+    return {
+        "id": "resp_test",
+        "object": "response",
+        "created_at": 1,
+        "model": "test-model",
+        "status": status,
+        "output": [] if output is None else output,
+        "error": None,
+        "incomplete_details": None,
+        "instructions": None,
+        "metadata": None,
+        "parallel_tool_calls": True,
+        "temperature": 1,
+        "tool_choice": "auto",
+        "tools": [],
+        "top_p": 1,
+        "usage": None,
+        **fields,
+    }
+
+
+def responses_text(text: str, *, status: str = "completed", phase: str | None = None) -> dict:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "status": status,
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text, "annotations": [], "logprobs": []}],
+        **({"phase": phase} if phase else {}),
+    }
+
+
+def responses_function_call(arguments: str, *, status: str = "completed") -> dict:
+    return {
+        "id": "fc_1",
+        "type": "function_call",
+        "status": status,
+        "call_id": "call_1",
+        "name": "get_weather",
+        "arguments": arguments,
+    }
+
+
+def responses_image(encoded: str) -> dict:
+    return {"id": "ig_1", "type": "image_generation_call", "status": "completed", "result": encoded}
+
+
+def responses_usage(input_tokens: int, output_tokens: int, *, cached: int = 0, reasoning: int = 0) -> dict:
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "input_tokens_details": {"cached_tokens": cached},
+        "output_tokens_details": {"reasoning_tokens": reasoning},
+    }
+
+
+def make_anthropic_reply(
+    content: list[dict], *, stop_reason: str | None = "end_turn", usage: dict | None = None
+) -> dict:
+    return {
+        "id": "msg_test",
+        "model": "claude-opus-5",
+        "type": "message",
+        "role": "assistant",
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "content": content,
+        "usage": {"input_tokens": 2, "output_tokens": 1, **(usage or {})},
+    }
+
+
+def mock_chat_reply(respx_mock: MockRouter, provider_name: str, *, base_url: str = "https://api.example.com"):
+    match provider_name:
+        case "openai_chat_completions":
+            path, payload = "/chat/completions", make_chat_reply()
+        case "openai_responses":
+            path, payload = "/responses", make_responses_reply([responses_text("好")])
+        case "anthropic_messages":
+            path, payload = "/v1/messages", make_anthropic_reply([{"type": "text", "text": "好"}])
+        case _:
+            raise AssertionError(f"未知测试协议 {provider_name}")
+    return respx_mock.post(f"{base_url.rstrip('/')}{path}").mock(return_value=httpx.Response(200, json=payload))
+
+
+class SSEByteStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: tuple[str, ...]):
+        self._chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            yield chunk.encode("utf-8")
+
+
+def sse_response(*chunks: str) -> httpx.Response:
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=SSEByteStream(chunks))
+
+
+def sse_event(data: dict, *, event: str | None = None) -> str:
+    prefix = f"event: {event}\n" if event else ""
+    return f"{prefix}data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def responses_stream(*events: tuple[str, dict]) -> httpx.Response:
+    return sse_response(
+        *(
+            sse_event({"type": event, "sequence_number": index, **data}, event=event)
+            for index, (event, data) in enumerate(events)
+        )
+    )
+
+
+def responses_created(**fields) -> tuple[str, dict]:
+    return "response.created", {"response": make_responses_reply(status="in_progress", **fields)}
+
+
+def responses_text_events(
+    *deltas: str,
+    output_index: int = 0,
+    phase: str | None = None,
+    done: bool = True,
+) -> list[tuple[str, dict]]:
+    """构造同一条 Responses 文本消息的内容事件。"""
+    item = responses_text("".join(deltas), phase=phase)
+    block = {"item_id": item["id"], "output_index": output_index, "content_index": 0}
+    events = [
+        (
+            "response.output_item.added",
+            {"output_index": output_index, "item": {**item, "status": "in_progress", "content": []}},
+        ),
+        ("response.content_part.added", {**block, "part": {**item["content"][0], "text": ""}}),
+        *(("response.output_text.delta", {**block, "delta": delta, "logprobs": []}) for delta in deltas),
+    ]
+    if done:
+        events.extend(
+            [
+                ("response.output_text.done", {**block, "text": "".join(deltas), "logprobs": []}),
+                ("response.content_part.done", {**block, "part": item["content"][0]}),
+                ("response.output_item.done", {"output_index": output_index, "item": item}),
+            ]
+        )
+    return events
+
+
+def anthropic_stream(*events: tuple[str, dict]) -> httpx.Response:
+    return sse_response(*(sse_event({"type": event, **fields}, event=event) for event, fields in events))
+
+
+def chat_chunk(
+    delta: dict | None,
+    *,
+    finish_reason: str | None = None,
+    usage: dict | None = None,
+    model: str = "test-model",
+) -> str:
+    return sse_event(
+        {
+            "id": "chatcmpl_test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": model,
+            "choices": [] if delta is None else [{"index": 0, "finish_reason": finish_reason, "delta": delta}],
+            "usage": usage,
+        }
+    )
 
 
 @pytest.mark.parametrize(
@@ -52,18 +301,16 @@ def make_messages():
         (ANTHROPIC_MESSAGES, {"type": "none"}),
     ],
 )
-def test_tool_choice_none_keeps_tools_and_overrides_extra_body(app: App, provider_name: str, expected: object):
+async def test_tool_choice_none_keeps_tools_and_overrides_extra_body(
+    app: App, respx_mock: MockRouter, provider_name: str, expected: object
+):
     """收尾请求保留工具定义，并强制覆盖模型配置中的工具选择。"""
-    from src.plugins.llm.providers import get_provider
-    from src.plugins.llm.schemas import ToolParam
+    config = make_config(provider_name, extra_body={"tool_choice": "required"})
+    route = mock_chat_reply(respx_mock, provider_name)
 
-    tools = [ToolParam(name="get_weather", description="查询天气", parameters={"type": "object"})]
-    provider = get_provider(provider_name)(
-        make_config(provider_name, extra_body={"tool_choice": "required"}),
-    )
+    await request_model(config, tools=[weather_tool()], settings=ModelSettings(tool_choice="none"))
 
-    payload = provider.build_payload(make_messages(), tools, tool_choice="none")
-
+    payload = json.loads(route.calls.last.request.content)
     assert payload["tools"]
     assert payload["tool_choice"] == expected
 
@@ -74,26 +321,25 @@ def test_tool_choice_none_keeps_tools_and_overrides_extra_body(app: App, provide
 @respx.mock(assert_all_called=True)
 async def test_chat_request_and_response(app: App, respx_mock: MockRouter):
     """chat 格式：system 是一条消息，用量字段为 prompt/completion_tokens"""
-    from src.plugins.llm.providers import ChatProvider
-
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
         return_value=httpx.Response(
             200,
-            json={
-                "model": "test-model",
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {"role": "assistant", "content": "你好呀", "reasoning_content": "在想"},
-                    }
-                ],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            },
+            json=make_chat_reply(
+                "你好呀",
+                model="gpt-4o-mini",
+                usage=chat_usage(10, 5),
+            ),
         )
     )
 
-    provider = ChatProvider(make_config(OPENAI_CHAT_COMPLETIONS))
-    completion = await provider.chat(make_messages())
+    config = make_config(
+        OPENAI_CHAT_COMPLETIONS,
+        model="gpt-4o-mini",
+        max_tokens=12,
+        temperature=0.3,
+        extra_body={"tool_choice": "auto", "provider_option": True},
+    )
+    response = await request_model(config)
 
     request = route.calls[0].request
     payload = json.loads(request.content)
@@ -103,37 +349,31 @@ async def test_chat_request_and_response(app: App, respx_mock: MockRouter):
     # system 作为普通消息留在 messages 里
     assert payload["messages"][0] == {"role": "system", "content": "你是一个助手"}
     assert payload["messages"][1] == {"role": "user", "content": "你好"}
-    assert payload["model"] == "test-model"
+    assert payload["model"] == "gpt-4o-mini"
+    assert payload["max_completion_tokens"] == 12
+    assert payload["temperature"] == 0.3
+    assert payload["tool_choice"] == "auto"
+    assert payload["provider_option"] is True
 
-    assert completion.content == "你好呀"
-    assert completion.reasoning == "在想"
-    assert completion.finish_reason == "stop"
-    assert completion.usage.input_tokens == 10
-    assert completion.usage.output_tokens == 5
+    assert response.text == "你好呀"
+    assert response.finish_reason == "stop"
+    assert response.usage.input_tokens == 10
+    assert response.usage.output_tokens == 5
 
 
 @respx.mock(assert_all_called=True)
 async def test_provider_logs_metadata_without_payload(app: App, respx_mock: MockRouter, mocker):
     """Provider 日志只记录请求元数据，不记录提示词或密钥。"""
-    from src.plugins.llm.providers import ChatProvider
-    from src.plugins.llm.schemas import Message
-
-    logger_debug = mocker.patch("src.plugins.llm.providers.base.logger.debug")
+    logger_debug = mocker.patch("src.plugins.llm.model.logger.debug")
     respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "model": "actual-model",
-                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "private-output"}}],
-            },
-        )
+        return_value=httpx.Response(200, json=make_chat_reply("private-output", model="actual-model"))
     )
 
-    provider = ChatProvider(
+    await request_model(
         make_config(OPENAI_CHAT_COMPLETIONS, api_key="secret-key"),
+        [ModelRequest([UserPromptPart("private-prompt")])],
         session_affinity="abcdef1234567890",
     )
-    await provider.chat([Message.user("private-prompt")])
 
     log_text = " ".join(str(item) for item in logger_debug.call_args_list)
     assert "abcdef12" in log_text
@@ -146,62 +386,46 @@ async def test_provider_logs_metadata_without_payload(app: App, respx_mock: Mock
 
 @respx.mock(assert_all_called=True)
 async def test_provider_reports_non_json_response_without_body(app: App, respx_mock: MockRouter, mocker):
-    """非 JSON 响应转换为可诊断的 ProviderError，但日志不包含响应正文。"""
-    from src.plugins.llm.providers import ChatProvider, ProviderError
+    """网关的 HTTP 错误保留状态，日志隐藏正文。"""
+    from src.plugins.llm.model_support import ProviderError
 
     body = "<html>private gateway failure</html>"
     respx_mock.post("https://api.example.com/chat/completions").mock(
         return_value=httpx.Response(502, headers={"content-type": "text/html; charset=utf-8"}, text=body)
     )
-    logger_warning = mocker.patch("src.plugins.llm.providers.base.logger.warning")
+    logger_warning = mocker.patch("src.plugins.llm.model_support.logger.warning")
 
-    provider = ChatProvider(make_config(OPENAI_CHAT_COMPLETIONS), session_affinity="abcdef1234567890")
-    with pytest.raises(ProviderError, match=r"无效 JSON.*HTTP 502.*Content-Type=text/html.*位置=1:1"):
-        await provider.chat(make_messages())
+    config = make_config(OPENAI_CHAT_COMPLETIONS)
+    with pytest.raises(ProviderError, match="502"):
+        await request_model(config, session_affinity="abcdef1234567890")
 
     log_text = " ".join(str(item) for item in logger_warning.call_args_list)
-    assert "abcdef12" in log_text
-    assert "HTTP 502" in log_text
-    assert "Content-Type=text/html" in log_text
+    assert "502" in log_text
     assert body not in log_text
 
 
 @respx.mock(assert_all_called=True)
 async def test_chat_tools_and_images(app: App, respx_mock: MockRouter):
     """chat 格式：工具嵌套在 function 下，图片用 image_url + data URI"""
-    from src.plugins.llm.providers import ChatProvider
-    from src.plugins.llm.schemas import ImageContent, Message, ToolParam
-
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
         return_value=httpx.Response(
             200,
-            json={
-                "model": "test-model",
-                "choices": [
+            json=make_chat_reply(
+                None,
+                finish_reason="tool_calls",
+                tool_calls=[
                     {
-                        "finish_reason": "tool_calls",
-                        "message": {
-                            "role": "assistant",
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": "call_1",
-                                    "type": "function",
-                                    "function": {"name": "get_weather", "arguments": '{"city": "成都"}'},
-                                }
-                            ],
-                        },
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": "成都"}'},
                     }
                 ],
-            },
+            ),
         )
     )
 
-    tools = [ToolParam(name="get_weather", description="查询天气", parameters={"type": "object", "properties": {}})]
-    messages = [Message.user("天气", [ImageContent(data=b"fakeimage", mimetype="image/png")])]
-
-    provider = ChatProvider(make_config(OPENAI_CHAT_COMPLETIONS))
-    completion = await provider.chat(messages, tools)
+    messages = [ModelRequest([UserPromptPart(["天气", BinaryContent(b"fakeimage", media_type="image/png")])])]
+    response = await request_model(make_config(OPENAI_CHAT_COMPLETIONS), messages, tools=[weather_tool()])
 
     payload = json.loads(route.calls[0].request.content)
     assert payload["tools"][0]["function"]["name"] == "get_weather"
@@ -209,71 +433,99 @@ async def test_chat_tools_and_images(app: App, respx_mock: MockRouter):
     assert content[0] == {"type": "text", "text": "天气"}
     assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
 
-    assert completion.tool_calls[0].name == "get_weather"
-    assert completion.tool_calls[0].arguments == {"city": "成都"}
+    (call,) = response.tool_calls
+    assert call.tool_name == "get_weather"
+    assert call.args_as_dict() == {"city": "成都"}
 
 
-def test_chat_reasoning_content_round_trip(app: App):
-    """DeepSeek 工具回合需要原样回传 reasoning_content"""
-    from src.plugins.llm.providers import ChatProvider
-    from src.plugins.llm.schemas import Message
+@pytest.mark.parametrize("stream", [False, True], ids=["单次回复", "流式回复"])
+async def test_deepseek_reasoning_content_round_trip(app: App, respx_mock: MockRouter, stream: bool):
+    """DeepSeek 的推理和工具结果按其原生协议回传。"""
+    from src.plugins.llm.model import open_model
 
-    provider = ChatProvider(make_config(OPENAI_CHAT_COMPLETIONS))
-    completion = provider.parse_response(
-        {
-            "model": "test-model",
-            "choices": [
-                {
-                    "finish_reason": "tool_calls",
-                    "message": {
-                        "role": "assistant",
-                        "content": None,
-                        "reasoning_content": "需要查询天气",
-                        "tool_calls": [
-                            {
-                                "id": "call_1",
-                                "type": "function",
-                                "function": {"name": "get_weather", "arguments": '{"city":"成都"}'},
-                            }
-                        ],
-                    },
-                }
-            ],
-        }
+    model_name = "deepseek-reasoner"
+    usage = {**chat_usage(10, 3), "prompt_cache_hit_tokens": 6, "prompt_cache_miss_tokens": 4}
+    tool = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city":"成都"}'},
+    }
+    if stream:
+        first = sse_response(
+            chat_chunk({"role": "assistant", "reasoning_content": "需要查询"}, model=model_name),
+            chat_chunk({"reasoning_content": "天气"}, model=model_name),
+            chat_chunk({"tool_calls": [{"index": 0, **tool}]}, model=model_name),
+            chat_chunk({}, finish_reason="tool_calls", model=model_name),
+            chat_chunk(None, usage=usage, model=model_name),
+            "data: [DONE]\n\n",
+        )
+        final = sse_response(
+            chat_chunk({"role": "assistant", "content": "晴"}, model=model_name),
+            chat_chunk({}, finish_reason="stop", model=model_name),
+            "data: [DONE]\n\n",
+        )
+    else:
+        first = httpx.Response(
+            200,
+            json=make_chat_reply(
+                None,
+                model=model_name,
+                finish_reason="tool_calls",
+                reasoning_content="需要查询天气",
+                tool_calls=[tool],
+                usage=usage,
+            ),
+        )
+        final = httpx.Response(200, json=make_chat_reply("晴", model=model_name))
+    route = respx_mock.post("https://api.deepseek.com/chat/completions").mock(side_effect=[first, final])
+
+    config = make_config(
+        OPENAI_CHAT_COMPLETIONS, base_url="https://api.deepseek.com", model=model_name, max_tokens=50, stream=stream
     )
+    messages: list[ModelMessage] = [ModelRequest([UserPromptPart("天气")])]
+    params = ModelRequestParameters(function_tools=[weather_tool()])
+    async with open_model(config) as model:
+        response = await model.request(messages, None, params)
+        assert response.thinking == "需要查询天气"
+        assert response.provider_name == "deepseek"
+        assert response.usage.input_tokens == 10
+        assert response.usage.output_tokens == 3
+        assert response.usage.cache_read_tokens == 6
+        followup = await model.request([*messages, response, weather_result("call_1")], None, params)
 
-    payload = provider.build_payload([Message.user("天气"), completion.message, Message.tool("call_1", "晴")])
-
+    assert followup.text == "晴"
+    assert route.call_count == 2
+    payload = json.loads(route.calls.last.request.content)
+    assert payload["max_tokens"] == 50
     assert payload["messages"][1]["reasoning_content"] == "需要查询天气"
     assert payload["messages"][1]["tool_calls"][0]["id"] == "call_1"
+    assert payload["messages"][2]["tool_call_id"] == "call_1"
 
 
 @respx.mock(assert_all_called=True)
 async def test_chat_stream(app: App, respx_mock: MockRouter):
     """chat 格式：流式分片按 index 拼接，[DONE] 结束"""
-    from src.plugins.llm.providers import ChatProvider
-
     chunks = [
-        'data: {"model":"test-model","choices":[{"delta":{"reasoning_content":"想"}}]}\n\n',
-        'data: {"model":"test-model","choices":[{"delta":{"content":"你"}}]}\n\n',
-        'data: {"model":"test-model","choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\n',
-        'data: {"model":"test-model","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}\n\n',
+        chat_chunk({"role": "assistant", "content": ""}),
+        chat_chunk({"content": "你"}),
+        chat_chunk({"content": "好"}),
+        chat_chunk({}, finish_reason="stop"),
+        chat_chunk(None, usage=chat_usage(3, 2)),
         "data: [DONE]\n\n",
     ]
-    route = respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(200, text="".join(chunks))
-    )
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(return_value=sse_response(*chunks))
 
-    provider = ChatProvider(make_config(OPENAI_CHAT_COMPLETIONS, stream=True), session_affinity="test-affinity")
-    completion = await provider.chat(make_messages())
+    response = await request_model(make_config(OPENAI_CHAT_COMPLETIONS, stream=True), session_affinity="test-affinity")
 
     request = route.calls[0].request
     assert request.headers["user-agent"] == f"CoolQBot/{PROJECT_VERSION}"
     assert request.headers["x-session-affinity"] == "test-affinity"
-    assert completion.content == "你好"
-    assert completion.reasoning == "想"
-    assert completion.finish_reason == "stop"
-    assert completion.usage.output_tokens == 2
+    payload = json.loads(request.content)
+    assert payload["stream"] is True
+    assert payload["stream_options"]["include_usage"] is True
+    assert response.text == "你好"
+    assert response.finish_reason == "stop"
+    assert response.usage.output_tokens == 2
 
 
 # ----------------------------------------------------------- responses 格式
@@ -281,179 +533,191 @@ async def test_chat_stream(app: App, respx_mock: MockRouter):
 
 @respx.mock(assert_all_called=True)
 async def test_responses_request_and_response(app: App, respx_mock: MockRouter):
-    """responses 格式：system 走 instructions，工具定义扁平，用量为 input/output_tokens"""
-    from src.plugins.llm.providers import ResponsesProvider
-    from src.plugins.llm.schemas import ToolParam
-
+    """Responses 使用标准消息、工具定义和用量字段。"""
     route = respx_mock.post("https://api.example.com/responses").mock(
         return_value=httpx.Response(
             200,
-            json={
-                "model": "test-model",
-                "status": "completed",
-                "output": [
-                    {"type": "reasoning", "summary": [{"type": "summary_text", "text": "在想"}]},
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": "你好呀"}],
-                    },
+            json=make_responses_reply(
+                [
+                    {"id": "rs_1", "type": "reasoning", "summary": [{"type": "summary_text", "text": "在想"}]},
+                    responses_text("你好呀"),
                 ],
-                "usage": {
-                    "input_tokens": 10,
-                    "output_tokens": 5,
-                    "output_tokens_details": {"reasoning_tokens": 3},
-                    "input_tokens_details": {"cached_tokens": 2},
-                },
-            },
+                usage=responses_usage(10, 5, cached=2, reasoning=3),
+            ),
         )
     )
 
-    tools = [ToolParam(name="get_weather", description="查询天气", parameters={"type": "object", "properties": {}})]
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES))
-    completion = await provider.chat(make_messages(), tools)
+    response = await request_model(make_config(OPENAI_RESPONSES), tools=[weather_tool()])
 
     payload = json.loads(route.calls[0].request.content)
-    # system 不在 input 里，而是提到顶层 instructions
-    assert payload["instructions"] == "你是一个助手"
-    assert payload["input"][0]["content"][0] == {"type": "input_text", "text": "你好"}
+    assert payload["input"] == [{"role": "system", "content": "你是一个助手"}, {"role": "user", "content": "你好"}]
+    assert payload["store"] is False
     # 工具定义是扁平结构，没有 function 嵌套
     assert payload["tools"][0]["name"] == "get_weather"
     assert "function" not in payload["tools"][0]
 
-    assert completion.content == "你好呀"
-    assert completion.reasoning == "在想"
-    assert completion.finish_reason == "stop"
-    assert completion.usage.input_tokens == 10
-    assert completion.usage.reasoning_tokens == 3
-    assert completion.usage.cache_read_tokens == 2
+    assert response.text == "你好呀"
+    assert response.thinking == "在想"
+    assert response.finish_reason == "stop"
+    assert response.usage.input_tokens == 10
+    assert response.usage.output_reasoning_tokens == 3
+    assert response.usage.cache_read_tokens == 2
 
 
 @respx.mock(assert_all_called=True)
 async def test_responses_tool_call_and_result(app: App, respx_mock: MockRouter):
     """responses 格式：工具结果作为 function_call_output 回传"""
-    from src.plugins.llm.providers import ResponsesProvider
-    from src.plugins.llm.schemas import Message, ToolCall
+    from src.plugins.llm.model import response_completion
 
     route = respx_mock.post("https://api.example.com/responses").mock(
         return_value=httpx.Response(
             200,
-            json={
-                "model": "test-model",
-                "status": "completed",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_1",
-                        "name": "get_weather",
-                        "arguments": '{"city": "成都"}',
-                    }
-                ],
-            },
+            json=make_responses_reply([responses_function_call('{"city": "成都"}')]),
         )
     )
 
-    messages = [
-        Message.user("天气"),
-        Message.assistant(tool_calls=[ToolCall(id="call_0", name="get_weather", arguments={"city": "成都"})]),
-        Message.tool("call_0", "晴"),
+    messages: list[ModelMessage] = [
+        ModelRequest([UserPromptPart("天气")]),
+        ModelResponse([ToolCallPart("get_weather", {"city": "成都"}, tool_call_id="call_0")]),
+        weather_result("call_0"),
     ]
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES))
-    completion = await provider.chat(messages)
+    response = await request_model(make_config(OPENAI_RESPONSES), messages, tools=[weather_tool()])
 
     payload = json.loads(route.calls[0].request.content)
     assert payload["input"][-1] == {"type": "function_call_output", "call_id": "call_0", "output": "晴"}
 
-    assert completion.tool_calls[0].id == "call_1"
-    assert completion.tool_calls[0].arguments == {"city": "成都"}
-    assert completion.finish_reason == "tool_calls"
+    (call,) = response.tool_calls
+    assert call.tool_call_id == "call_1"
+    assert call.args_as_dict() == {"city": "成都"}
+    assert response_completion(response).finish_reason == "tool_calls"
 
 
-def test_responses_output_items_round_trip(app: App):
-    """Responses 工具回合应把原始 output items 作为顶层 input items 回传"""
-    from src.plugins.llm.providers import ResponsesProvider
-    from src.plugins.llm.schemas import Message
+async def test_responses_output_items_round_trip(app: App, respx_mock: MockRouter):
+    """Responses 工具回合续传推理项目、函数调用和相应结果。"""
+    from src.plugins.llm.model import open_model
 
+    model_name = "gpt-5.4"
     output = [
         {
             "id": "rs_1",
             "type": "reasoning",
             "summary": [{"type": "summary_text", "text": "需要查询天气"}],
+            "encrypted_content": "encrypted",
         },
-        {
-            "id": "fc_1",
-            "type": "function_call",
-            "call_id": "call_1",
-            "name": "get_weather",
-            "arguments": '{"city":"成都"}',
-        },
+        responses_function_call('{"city":"成都"}'),
     ]
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES))
-    completion = provider.parse_response({"model": "test-model", "status": "completed", "output": output})
+    route = respx_mock.post("https://api.example.com/responses").mock(
+        side_effect=[
+            httpx.Response(200, json=make_responses_reply(output, model=model_name)),
+            httpx.Response(200, json=make_responses_reply([responses_text("晴")], model=model_name)),
+        ]
+    )
+    messages: list[ModelMessage] = [ModelRequest([UserPromptPart("天气")])]
+    params = ModelRequestParameters(function_tools=[weather_tool()])
+    async with open_model(make_config(OPENAI_RESPONSES, model=model_name)) as model:
+        response = await model.request(messages, None, params)
+        followup = await model.request([*messages, response, weather_result("call_1")], None, params)
 
-    payload = provider.build_payload([Message.user("天气"), completion.message, Message.tool("call_1", "晴")])
-
-    assert payload["input"] == [
-        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "天气"}]},
-        *output,
-        {"type": "function_call_output", "call_id": "call_1", "output": "晴"},
-    ]
+    assert followup.text == "晴"
+    assert route.call_count == 2
+    payload = json.loads(route.calls.last.request.content)
+    user, reasoning, function, result = payload["input"]
+    assert user["role"] == "user"
+    assert user["content"] == "天气"
+    assert payload["store"] is False
+    assert reasoning["type"] == "reasoning"
+    assert reasoning["id"] == "rs_1"
+    assert reasoning["summary"] == output[0]["summary"]
+    assert reasoning["encrypted_content"] == "encrypted"
+    assert (function["type"], function["id"], function["call_id"]) == ("function_call", "fc_1", "call_1")
+    assert function["name"] == "get_weather"
+    assert json.loads(function["arguments"]) == {"city": "成都"}
+    assert result == {"type": "function_call_output", "call_id": "call_1", "output": "晴"}
 
 
 @respx.mock(assert_all_called=True)
 async def test_responses_stream(app: App, respx_mock: MockRouter):
-    """responses 格式：按事件名分发，工具参数分片累积"""
-    from src.plugins.llm.providers import ResponsesProvider
-    from src.plugins.llm.schemas import Message
+    """Responses 流式事件累积文字、推理摘要和函数参数。"""
+    from src.plugins.llm.model import open_model
 
-    chunks = [
-        'event: response.created\ndata: {"response":{"model":"test-model"}}\n\n',
-        'event: response.output_item.added\ndata: {"output_index":0,'
-        '"item":{"id":"rs_1","type":"reasoning","summary":[]}}\n\n',
-        'event: response.reasoning_summary_text.delta\ndata: {"delta":"想"}\n\n',
-        'event: response.output_item.done\ndata: {"output_index":0,'
-        '"item":{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"想"}],'
-        '"encrypted_content":"encrypted"}}\n\n',
-        'event: response.output_item.added\ndata: {"output_index":1,'
-        '"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}\n\n',
-        'event: response.output_text.delta\ndata: {"delta":"你"}\n\n',
-        'event: response.output_text.delta\ndata: {"delta":"好"}\n\n',
-        'event: response.output_item.done\ndata: {"output_index":1,'
-        '"item":{"id":"msg_1","type":"message","role":"assistant",'
-        '"content":[{"type":"output_text","text":"你好"}]}}\n\n',
-        'event: response.output_item.added\ndata: {"output_index":2,"item":{"type":"function_call","id":"fc_1",'
-        '"call_id":"call_1","name":"get_weather"}}\n\n',
-        'event: response.function_call_arguments.delta\ndata: {"item_id":"fc_1","delta":"{\\"city\\":"}\n\n',
-        'event: response.function_call_arguments.done\ndata: {"item_id":"fc_1",'
-        '"arguments":"{\\"city\\": \\"成都\\"}"}\n\n',
-        'event: response.output_item.done\ndata: {"output_index":2,"item":{"type":"function_call",'
-        '"id":"fc_1","call_id":"call_1","name":"get_weather",'
-        '"arguments":"{\\"city\\": \\"成都\\"}"}}\n\n',
-        'event: response.completed\ndata: {"response":{"model":"test-model",'
-        '"usage":{"input_tokens":3,"output_tokens":2}}}\n\n',
-    ]
-    respx_mock.post("https://api.example.com/responses").mock(return_value=httpx.Response(200, text="".join(chunks)))
+    model_name = "gpt-5.4"
+    reasoning = {"id": "rs_1", "type": "reasoning", "summary": [], "status": "in_progress"}
+    summary_part = {"type": "summary_text", "text": "想"}
+    finished_reasoning = {
+        **reasoning,
+        "status": "completed",
+        "summary": [summary_part],
+        "encrypted_content": "encrypted",
+    }
+    summary_event = {"item_id": "rs_1", "output_index": 0, "summary_index": 0}
+    arguments = '{"city":"成都"}'
+    function = responses_function_call(arguments)
+    function_event = {"item_id": "fc_1", "output_index": 2}
+    message = responses_text("你好", phase="commentary")
+    initial = responses_stream(
+        responses_created(model=model_name),
+        ("response.output_item.added", {"output_index": 0, "item": reasoning}),
+        ("response.reasoning_summary_part.added", {**summary_event, "part": {**summary_part, "text": ""}}),
+        ("response.reasoning_summary_text.delta", {**summary_event, "delta": "想"}),
+        ("response.reasoning_summary_text.done", {**summary_event, "text": "想"}),
+        ("response.reasoning_summary_part.done", {**summary_event, "part": summary_part}),
+        ("response.output_item.done", {"output_index": 0, "item": finished_reasoning}),
+        *responses_text_events("你", "好", output_index=1, phase="commentary"),
+        (
+            "response.output_item.added",
+            {"output_index": 2, "item": responses_function_call("", status="in_progress")},
+        ),
+        ("response.function_call_arguments.delta", {**function_event, "delta": '{"city":'}),
+        ("response.function_call_arguments.delta", {**function_event, "delta": '"成都"}'}),
+        ("response.function_call_arguments.done", {**function_event, "arguments": arguments}),
+        ("response.output_item.done", {"output_index": 2, "item": function}),
+        (
+            "response.completed",
+            {
+                "response": make_responses_reply(
+                    [finished_reasoning, message, function], model=model_name, usage=responses_usage(3, 2)
+                )
+            },
+        ),
+    )
+    final = responses_stream(
+        responses_created(model=model_name, id="resp_followup"),
+        *responses_text_events("晴"),
+        (
+            "response.completed",
+            {"response": make_responses_reply([responses_text("晴")], model=model_name, id="resp_followup")},
+        ),
+    )
+    route = respx_mock.post("https://api.example.com/responses").mock(side_effect=[initial, final])
 
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES, stream=True))
-    completion = await provider.chat(make_messages())
+    messages = make_messages()
+    params = ModelRequestParameters(function_tools=[weather_tool()])
+    async with open_model(make_config(OPENAI_RESPONSES, stream=True, model=model_name)) as model:
+        response = await model.request(messages, None, params)
+        followup = await model.request([*messages, response, weather_result("call_1")], None, params)
 
-    assert completion.content == "你好"
-    assert completion.reasoning == "想"
-    assert completion.tool_calls[0].id == "call_1"
-    assert completion.tool_calls[0].name == "get_weather"
-    assert completion.tool_calls[0].arguments == {"city": "成都"}
-    assert completion.usage.output_tokens == 2
+    assert response.text == "你好"
+    assert response.thinking == "想"
+    (call,) = response.tool_calls
+    assert call.tool_call_id == "call_1"
+    assert call.tool_name == "get_weather"
+    assert call.args_as_dict() == {"city": "成都"}
+    assert response.usage.output_tokens == 2
 
-    payload = provider.build_payload([Message.user("天气"), completion.message, Message.tool("call_1", "晴")])
-    assert [item["type"] for item in payload["input"]] == [
-        "message",
-        "reasoning",
-        "message",
-        "function_call",
-        "function_call_output",
-    ]
-    assert payload["input"][1]["encrypted_content"] == "encrypted"
-    assert payload["input"][3]["arguments"] == '{"city": "成都"}'
+    assert followup.text == "晴"
+    assert route.call_count == 2
+    payload = json.loads(route.calls.last.request.content)
+    assert payload["stream"] is True
+    assert payload["store"] is False
+    system, user, prior_reasoning, prior_message, prior_call, result = payload["input"]
+    assert system["role"] == "system"
+    assert user["role"] == "user"
+    assert (prior_reasoning["type"], prior_reasoning["id"]) == ("reasoning", "rs_1")
+    assert prior_reasoning["encrypted_content"] == "encrypted"
+    assert (prior_message["role"], prior_message["phase"]) == ("assistant", "commentary")
+    assert (prior_call["type"], prior_call["call_id"]) == ("function_call", "call_1")
+    assert json.loads(prior_call["arguments"]) == {"city": "成都"}
+    assert result == {"type": "function_call_output", "call_id": "call_1", "output": "晴"}
 
 
 # ----------------------------------------------------------- anthropic 格式
@@ -461,112 +725,122 @@ async def test_responses_stream(app: App, respx_mock: MockRouter):
 
 @respx.mock(assert_all_called=True)
 async def test_anthropic_request_and_response(app: App, respx_mock: MockRouter):
-    """anthropic 格式：x-api-key 认证，system 提到顶层，工具用 input_schema"""
-    from src.plugins.llm.providers import AnthropicProvider
-    from src.plugins.llm.schemas import ToolParam
+    """Anthropic 请求使用 SDK 的鉴权和版本，系统提示与工具定义走各自的标准字段。"""
+    from anthropic import AsyncAnthropic
+
+    from src.plugins.llm.model import response_completion
 
     route = respx_mock.post("https://api.example.com/v1/messages").mock(
         return_value=httpx.Response(
             200,
-            json={
-                "model": "claude-opus-5",
-                "stop_reason": "end_turn",
-                "content": [
-                    {"type": "thinking", "thinking": "在想"},
+            json=make_anthropic_reply(
+                [
+                    {"type": "thinking", "thinking": "在想", "signature": "sig_test"},
                     {"type": "text", "text": "你好呀"},
                 ],
-                "usage": {
+                usage={
                     "input_tokens": 10,
                     "output_tokens": 5,
                     "cache_read_input_tokens": 2,
                     "cache_creation_input_tokens": 1,
                 },
-            },
+            ),
         )
     )
 
-    tools = [ToolParam(name="get_weather", description="查询天气", parameters={"type": "object", "properties": {}})]
-    provider = AnthropicProvider(make_config(ANTHROPIC_MESSAGES))
-    completion = await provider.chat(make_messages(), tools)
+    response = await request_model(make_config(ANTHROPIC_MESSAGES), tools=[weather_tool()])
 
     request = route.calls[0].request
     payload = json.loads(request.content)
-    # Anthropic 用 x-api-key 而非 Bearer
-    assert request.headers["x-api-key"] == "sk-test"
-    assert request.headers["anthropic-version"] == "2023-06-01"
+    assert request.headers["authorization"] == "Bearer sk-test"
+    assert "x-api-key" not in request.headers
+    async with AsyncAnthropic(api_key="sk-test") as sdk:
+        assert request.headers["anthropic-version"] == sdk.default_headers["anthropic-version"]
     assert payload["system"] == "你是一个助手"
     assert payload["messages"][0] == {"role": "user", "content": [{"type": "text", "text": "你好"}]}
     # max_tokens 是必填项
     assert payload["max_tokens"] > 0
     assert payload["tools"][0]["input_schema"] == {"type": "object", "properties": {}}
 
-    assert completion.content == "你好呀"
-    assert completion.reasoning == "在想"
+    assert response.text == "你好呀"
+    assert response.thinking == "在想"
     # stop_reason 已归一化
-    assert completion.finish_reason == "stop"
-    assert completion.usage.cache_read_tokens == 2
-    assert completion.usage.cache_write_tokens == 1
+    assert response.finish_reason == "stop"
+    assert response.usage.cache_read_tokens == 2
+    assert response.usage.cache_write_tokens == 1
+    assert response.usage.input_tokens == 13
+    assert response_completion(response).usage.input_tokens == 10
 
 
 @respx.mock(assert_all_called=True)
 async def test_anthropic_tool_result_folds_into_user(app: App, respx_mock: MockRouter):
     """anthropic 格式：tool 角色不存在，工具结果折叠进 user 消息的 tool_result 块"""
-    from src.plugins.llm.providers import AnthropicProvider
-    from src.plugins.llm.schemas import Message, ToolCall
-
     route = respx_mock.post("https://api.example.com/v1/messages").mock(
         return_value=httpx.Response(
             200,
-            json={
-                "model": "claude-opus-5",
-                "stop_reason": "tool_use",
-                "content": [
-                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "成都"}},
-                ],
-            },
+            json=make_anthropic_reply(
+                [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "成都"}}],
+                stop_reason="tool_use",
+            ),
         )
     )
 
-    messages = [
-        Message.user("天气"),
-        Message.assistant(tool_calls=[ToolCall(id="toolu_0", name="get_weather", arguments={"city": "成都"})]),
-        Message.tool("toolu_0", "晴"),
-        Message.tool("toolu_x", "26 度"),
+    messages: list[ModelMessage] = [
+        ModelRequest([UserPromptPart("天气")]),
+        ModelResponse(
+            [
+                ToolCallPart("get_weather", {"city": "成都"}, tool_call_id="toolu_0"),
+                ToolCallPart("get_weather", {"city": "重庆"}, tool_call_id="toolu_x"),
+            ]
+        ),
+        ModelRequest(
+            [
+                ToolReturnPart("get_weather", "晴", tool_call_id="toolu_0"),
+                ToolReturnPart("get_weather", "26 度", tool_call_id="toolu_x"),
+            ]
+        ),
     ]
-    provider = AnthropicProvider(make_config(ANTHROPIC_MESSAGES))
-    completion = await provider.chat(messages)
+    response = await request_model(make_config(ANTHROPIC_MESSAGES), messages, tools=[weather_tool()])
 
     payload = json.loads(route.calls[0].request.content)
     # 两条工具结果被合并进同一条 user 消息，避免出现连续 user 消息
     assert payload["messages"][-1]["role"] == "user"
-    assert [b["type"] for b in payload["messages"][-1]["content"]] == ["tool_result", "tool_result"]
+    assert [(block["type"], block["tool_use_id"]) for block in payload["messages"][-1]["content"]] == [
+        ("tool_result", "toolu_0"),
+        ("tool_result", "toolu_x"),
+    ]
     assert payload["messages"][1]["content"][0]["type"] == "tool_use"
 
-    assert completion.tool_calls[0].id == "toolu_1"
-    assert completion.tool_calls[0].arguments == {"city": "成都"}
-    assert completion.finish_reason == "tool_calls"
+    (call,) = response.tool_calls
+    assert call.tool_call_id == "toolu_1"
+    assert call.args_as_dict() == {"city": "成都"}
+    assert response.finish_reason == "tool_call"
 
 
-def test_anthropic_thinking_blocks_round_trip(app: App):
-    """Anthropic 工具回合应原样回传 thinking、signature 与 redacted_thinking"""
-    from src.plugins.llm.providers import AnthropicProvider
-    from src.plugins.llm.schemas import Message
+async def test_anthropic_thinking_blocks_round_trip(app: App, respx_mock: MockRouter):
+    """Anthropic 工具回合应原样回传 thinking、signature 与 redacted_thinking。"""
+    from src.plugins.llm.model import open_model
 
     content = [
         {"type": "thinking", "thinking": "需要查询天气", "signature": "sig_1"},
         {"type": "redacted_thinking", "data": "encrypted"},
         {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "成都"}},
     ]
-    provider = AnthropicProvider(make_config(ANTHROPIC_MESSAGES))
-    completion = provider.parse_response(
-        {
-            "model": "claude-opus-5",
-            "stop_reason": "tool_use",
-            "content": content,
-        }
+    route = respx_mock.post("https://api.example.com/v1/messages").mock(
+        side_effect=[
+            httpx.Response(200, json=make_anthropic_reply(content, stop_reason="tool_use")),
+            httpx.Response(200, json=make_anthropic_reply([{"type": "text", "text": "晴"}])),
+        ]
     )
+    messages: list[ModelMessage] = [ModelRequest([UserPromptPart("天气")])]
+    params = ModelRequestParameters(function_tools=[weather_tool()])
+    async with open_model(make_config(ANTHROPIC_MESSAGES)) as model:
+        response = await model.request(messages, None, params)
+        followup = await model.request([*messages, response, weather_result("toolu_1")], None, params)
 
-    payload = provider.build_payload([Message.user("天气"), completion.message, Message.tool("toolu_1", "晴")])
+    assert followup.text == "晴"
+    assert route.call_count == 2
+    payload = json.loads(route.calls.last.request.content)
 
     assert payload["messages"][1] == {"role": "assistant", "content": content}
 
@@ -574,79 +848,87 @@ def test_anthropic_thinking_blocks_round_trip(app: App):
 @respx.mock(assert_all_called=True)
 async def test_anthropic_image_uses_base64_source(app: App, respx_mock: MockRouter):
     """anthropic 格式：图片用 source.base64，不带 data URI 前缀"""
-    from src.plugins.llm.providers import AnthropicProvider
-    from src.plugins.llm.schemas import ImageContent, Message
-
     route = respx_mock.post("https://api.example.com/v1/messages").mock(
-        return_value=httpx.Response(
-            200,
-            json={"model": "claude-opus-5", "stop_reason": "end_turn", "content": [{"type": "text", "text": "好"}]},
-        )
+        return_value=httpx.Response(200, json=make_anthropic_reply([{"type": "text", "text": "好"}]))
     )
 
-    messages = [Message.user("这是什么", [ImageContent(data=b"fakeimage", mimetype="image/jpeg")])]
-    provider = AnthropicProvider(make_config(ANTHROPIC_MESSAGES))
-    await provider.chat(messages)
+    messages = [ModelRequest([UserPromptPart(["这是什么", BinaryContent(b"fakeimage", media_type="image/jpeg")])])]
+    await request_model(make_config(ANTHROPIC_MESSAGES), messages)
 
     payload = json.loads(route.calls[0].request.content)
-    source = payload["messages"][0]["content"][0]["source"]
+    blocks = payload["messages"][0]["content"]
+    source = next(part["source"] for part in blocks if part["type"] == "image")
     assert source["type"] == "base64"
     assert source["media_type"] == "image/jpeg"
-    assert not source["data"].startswith("data:")
+    assert source["data"] == base64.b64encode(b"fakeimage").decode()
 
 
 @respx.mock(assert_all_called=True)
 async def test_anthropic_stream(app: App, respx_mock: MockRouter):
-    """anthropic 格式：内容块按 index 累积，工具入参是 partial_json 分片"""
-    from src.plugins.llm.providers import AnthropicProvider
-    from src.plugins.llm.schemas import Message
+    """Anthropic 流累积文字、签名推理和工具参数分片。"""
+    from src.plugins.llm.model import open_model, response_completion
 
-    chunks = [
-        'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5",'
-        '"usage":{"input_tokens":10,"output_tokens":0}}}\n\n',
-        'event: content_block_start\ndata: {"type":"content_block_start","index":0,'
-        '"content_block":{"type":"thinking"}}\n\n',
-        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
-        '"delta":{"type":"thinking_delta","thinking":"想"}}\n\n',
-        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
-        '"delta":{"type":"signature_delta","signature":"sig_1"}}\n\n',
-        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
-        'event: content_block_start\ndata: {"type":"content_block_start","index":1,'
-        '"content_block":{"type":"redacted_thinking","data":"encrypted"}}\n\n',
-        'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
-        'event: content_block_start\ndata: {"type":"content_block_start","index":2,'
-        '"content_block":{"type":"text","text":""}}\n\n',
-        'event: content_block_delta\ndata: {"type":"content_block_delta","index":2,'
-        '"delta":{"type":"text_delta","text":"你好"}}\n\n',
-        'event: content_block_stop\ndata: {"type":"content_block_stop","index":2}\n\n',
-        'event: content_block_start\ndata: {"type":"content_block_start","index":3,'
-        '"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather"}}\n\n',
-        'event: content_block_delta\ndata: {"type":"content_block_delta","index":3,'
-        '"delta":{"type":"input_json_delta","partial_json":"{\\"city\\":"}}\n\n',
-        'event: content_block_delta\ndata: {"type":"content_block_delta","index":3,'
-        '"delta":{"type":"input_json_delta","partial_json":" \\"成都\\"}"}}\n\n',
-        'event: content_block_stop\ndata: {"type":"content_block_stop","index":3}\n\n',
-        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},'
-        '"usage":{"output_tokens":7}}\n\n',
-        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
-    ]
-    respx_mock.post("https://api.example.com/v1/messages").mock(return_value=httpx.Response(200, text="".join(chunks)))
+    start = (
+        "message_start",
+        {"message": make_anthropic_reply([], stop_reason=None, usage={"input_tokens": 10, "output_tokens": 0})},
+    )
+    thinking = {"type": "thinking", "thinking": "", "signature": ""}
+    redacted = {"type": "redacted_thinking", "data": "encrypted"}
+    text = {"type": "text", "text": "", "citations": None}
+    tool = {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}
+    initial = anthropic_stream(
+        start,
+        ("content_block_start", {"index": 0, "content_block": thinking}),
+        ("content_block_delta", {"index": 0, "delta": {"type": "thinking_delta", "thinking": "想"}}),
+        ("content_block_delta", {"index": 0, "delta": {"type": "signature_delta", "signature": "sig_1"}}),
+        ("content_block_stop", {"index": 0}),
+        ("content_block_start", {"index": 1, "content_block": redacted}),
+        ("content_block_stop", {"index": 1}),
+        ("content_block_start", {"index": 2, "content_block": text}),
+        ("content_block_delta", {"index": 2, "delta": {"type": "text_delta", "text": "你"}}),
+        ("content_block_delta", {"index": 2, "delta": {"type": "text_delta", "text": "好"}}),
+        ("content_block_stop", {"index": 2}),
+        ("content_block_start", {"index": 3, "content_block": tool}),
+        ("content_block_delta", {"index": 3, "delta": {"type": "input_json_delta", "partial_json": '{"city":'}}),
+        ("content_block_delta", {"index": 3, "delta": {"type": "input_json_delta", "partial_json": '"成都"}'}}),
+        ("content_block_stop", {"index": 3}),
+        ("message_delta", {"delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 7}}),
+        ("message_stop", {}),
+    )
+    final = anthropic_stream(
+        start,
+        ("content_block_start", {"index": 0, "content_block": text}),
+        ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "晴"}}),
+        ("content_block_stop", {"index": 0}),
+        ("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 2}}),
+        ("message_stop", {}),
+    )
+    route = respx_mock.post("https://api.example.com/v1/messages").mock(side_effect=[initial, final])
 
-    provider = AnthropicProvider(make_config(ANTHROPIC_MESSAGES, stream=True))
-    completion = await provider.chat(make_messages())
+    messages = make_messages()
+    params = ModelRequestParameters(function_tools=[weather_tool()])
+    async with open_model(make_config(ANTHROPIC_MESSAGES, stream=True)) as model:
+        response = await model.request(messages, None, params)
+        followup = await model.request([*messages, response, weather_result("toolu_1")], None, params)
 
-    assert completion.content == "你好"
-    assert completion.reasoning == "想"
-    assert completion.tool_calls[0].name == "get_weather"
-    assert completion.tool_calls[0].arguments == {"city": "成都"}
-    assert completion.finish_reason == "tool_calls"
-    assert completion.usage.input_tokens == 10
-    assert completion.usage.output_tokens == 7
+    assert response.text == "你好"
+    assert response_completion(response).reasoning == "想"
+    (call,) = response.tool_calls
+    assert call.tool_name == "get_weather"
+    assert call.args_as_dict() == {"city": "成都"}
+    assert response.finish_reason == "tool_call"
+    assert response.usage.input_tokens == 10
+    assert response.usage.output_tokens == 7
+    assert response.model_name == "claude-opus-5"
+    assert followup.text == "晴"
+    assert followup.finish_reason == "stop"
 
-    payload = provider.build_payload([Message.user("天气"), completion.message, Message.tool("toolu_1", "晴")])
+    assert route.call_count == 2
+    payload = json.loads(route.calls.last.request.content)
+    assert payload["stream"] is True
     assistant_content = payload["messages"][1]["content"]
     assert assistant_content[0] == {"type": "thinking", "thinking": "想", "signature": "sig_1"}
-    assert assistant_content[1] == {"type": "redacted_thinking", "data": "encrypted"}
+    assert assistant_content[1] == redacted
 
 
 # ------------------------------------------------------------------ 其他
@@ -663,141 +945,168 @@ async def test_anthropic_stream(app: App, respx_mock: MockRouter):
 )
 def test_image_content_detects_mimetype(app: App, data: bytes, mimetype: str):
     """命令入口取得原始字节后应按文件签名识别媒体类型"""
-    from src.plugins.llm.schemas import ImageContent
+    from src.plugins.llm.schemas import image_from_bytes
 
-    assert ImageContent.from_bytes(data).mimetype == mimetype
+    assert image_from_bytes(data).media_type == mimetype
 
 
 def test_image_content_rejects_unknown_format(app: App):
     """不支持的附件不能伪装成 PNG 发送给供应商"""
-    from src.plugins.llm.schemas import ImageContent
+    from src.plugins.llm.schemas import image_from_bytes
 
     with pytest.raises(ValueError, match="不支持的图片格式"):
-        ImageContent.from_bytes(b"not-an-image")
+        image_from_bytes(b"not-an-image")
 
 
 @respx.mock(assert_all_called=True)
-async def test_stream_request_keeps_timeout(app: App, respx_mock: MockRouter, mocker):
-    """流式请求使用读取空闲超时，而不是关闭全部超时"""
-    from src.plugins.llm.providers import ChatProvider
-    from src.plugins.llm.providers import base as base_module
-
-    seen: list[object] = []
-    real_client = httpx.AsyncClient
-
-    class RecordingClient(real_client):
-        def __init__(self, *args, **kwargs):
-            seen.append(kwargs.get("timeout"))
-            super().__init__(*args, **kwargs)
-
-    mocker.patch.object(base_module.httpx, "AsyncClient", RecordingClient)
-    respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(200, text='data: {"choices":[]}\n\ndata: [DONE]\n\n')
+async def test_stream_request_keeps_timeout(app: App, respx_mock: MockRouter):
+    """流式请求的读取超时配置能传到实际的请求。"""
+    route = respx_mock.post("https://api.example.com/chat/completions").mock(
+        return_value=sse_response(
+            chat_chunk({"role": "assistant", "content": "好"}),
+            chat_chunk({}, finish_reason="stop"),
+            "data: [DONE]\n\n",
+        )
     )
 
-    provider = ChatProvider(make_config(OPENAI_CHAT_COMPLETIONS, stream=True, timeout=7))
-    await provider.chat(make_messages())
+    response = await request_model(make_config(OPENAI_CHAT_COMPLETIONS, stream=True, timeout=7))
 
-    assert seen == [7]
+    assert response.text == "好"
+    assert route.calls.last.request.extensions["timeout"] == {"connect": 7, "read": 7, "write": 7, "pool": 7}
 
 
-async def test_invalid_sse_json_raises(app: App):
-    """损坏的 SSE 数据不能被静默当成成功响应"""
-    from src.plugins.llm.providers import ProviderError
-    from src.plugins.llm.providers.base import iter_sse
+async def test_chat_invalid_json_in_stream_raises(app: App, respx_mock: MockRouter):
+    """传输中损坏的事件不能让半段回复成功返回。"""
+    from src.plugins.llm.model_support import ProviderError
 
-    response = httpx.Response(200, text="data: not-json\n\n")
+    respx_mock.post("https://api.example.com/chat/completions").mock(
+        return_value=sse_response(chat_chunk({"role": "assistant", "content": "半截"}), "data: not-json\n\n")
+    )
 
-    with pytest.raises(ProviderError, match="无效 JSON"):
-        async for _ in iter_sse(response):
-            pass
+    with pytest.raises(ProviderError):
+        await request_model(make_config(OPENAI_CHAT_COMPLETIONS, stream=True))
 
 
 @respx.mock(assert_all_called=True)
 async def test_responses_stream_error_raises(app: App, respx_mock: MockRouter):
-    """Responses 流中 error 事件不能返回此前累积的部分文本"""
-    from src.plugins.llm.providers import ProviderError, ResponsesProvider
+    """Responses 流中 error 事件不能返回此前累积的部分文本。"""
+    from src.plugins.llm.model_support import ProviderError
 
-    chunks = [
-        'event: response.output_text.delta\ndata: {"delta":"部分内容"}\n\n',
-        'event: error\ndata: {"type":"error","message":"上游流失败"}\n\n',
-    ]
-    respx_mock.post("https://api.example.com/responses").mock(return_value=httpx.Response(200, text="".join(chunks)))
+    respx_mock.post("https://api.example.com/responses").mock(
+        return_value=responses_stream(
+            responses_created(),
+            *responses_text_events("部分内容", done=False),
+            ("error", {"code": "server_error", "message": "上游流失败", "param": None}),
+        )
+    )
 
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES, stream=True))
     with pytest.raises(ProviderError, match="上游流失败"):
-        await provider.chat(make_messages())
+        await request_model(make_config(OPENAI_RESPONSES, stream=True))
 
 
 @respx.mock(assert_all_called=True)
 async def test_responses_failed_event_raises(app: App, respx_mock: MockRouter):
-    """Responses 的 response.failed 事件应转换为 ProviderError"""
-    from src.plugins.llm.providers import ProviderError, ResponsesProvider
+    """Responses 的 response.failed 事件应转换为 ProviderError。"""
+    from src.plugins.llm.model_support import ProviderError
 
-    chunks = ['event: response.failed\ndata: {"response":{"status":"failed","error":{"message":"响应生成失败"}}}\n\n']
-    respx_mock.post("https://api.example.com/responses").mock(return_value=httpx.Response(200, text="".join(chunks)))
+    respx_mock.post("https://api.example.com/responses").mock(
+        return_value=responses_stream(
+            responses_created(),
+            *responses_text_events("部分内容", done=False),
+            (
+                "response.failed",
+                {
+                    "response": make_responses_reply(
+                        status="failed", error={"code": "server_error", "message": "响应生成失败"}
+                    )
+                },
+            ),
+        )
+    )
 
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES, stream=True))
     with pytest.raises(ProviderError, match="响应生成失败"):
-        await provider.chat(make_messages())
+        await request_model(make_config(OPENAI_RESPONSES, stream=True))
 
 
 @respx.mock(assert_all_called=True)
 async def test_responses_incomplete_event_marks_length(app: App, respx_mock: MockRouter):
-    """Responses 因输出 token 上限中止时应保留文本并标记 length"""
-    from src.plugins.llm.providers import ResponsesProvider
-
-    chunks = [
-        'event: response.output_text.delta\ndata: {"delta":"部分内容"}\n\n',
-        'event: response.incomplete\ndata: {"response":{"status":"incomplete",'
-        '"incomplete_details":{"reason":"max_output_tokens"}}}\n\n',
-    ]
-    respx_mock.post("https://api.example.com/responses").mock(return_value=httpx.Response(200, text="".join(chunks)))
-
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES, stream=True))
-    completion = await provider.chat(make_messages())
-
-    assert completion.content == "部分内容"
-    assert completion.finish_reason == "length"
-
-
-@respx.mock(assert_all_called=True)
-async def test_error_response_raises(app: App, respx_mock: MockRouter):
-    """错误响应转换成 ProviderError"""
-    from src.plugins.llm.providers import ChatProvider, ProviderError
-
-    respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(401, json={"error": {"message": "无效的密钥"}})
+    """Responses 达到输出长度上限时保留已有文本和结束原因。"""
+    incomplete = make_responses_reply(
+        [responses_text("部分内容", status="incomplete")],
+        status="incomplete",
+        incomplete_details={"reason": "max_output_tokens"},
+    )
+    respx_mock.post("https://api.example.com/responses").mock(
+        return_value=responses_stream(
+            responses_created(),
+            *responses_text_events("部分内容", done=False),
+            ("response.incomplete", {"response": incomplete}),
+        )
     )
 
-    provider = ChatProvider(make_config(OPENAI_CHAT_COMPLETIONS))
-    with pytest.raises(ProviderError, match="无效的密钥"):
-        await provider.chat(make_messages())
+    response = await request_model(make_config(OPENAI_RESPONSES, stream=True))
+
+    assert response.text == "部分内容"
+    assert response.finish_reason == "length"
 
 
-async def test_get_provider_unknown(app: App):
-    """未知格式给出明确提示"""
-    from src.plugins.llm.providers import ProviderError, get_provider
+@pytest.mark.parametrize(
+    ("protocol", "path"),
+    [
+        (OPENAI_CHAT_COMPLETIONS, "/chat/completions"),
+        (OPENAI_RESPONSES, "/responses"),
+        (ANTHROPIC_MESSAGES, "/v1/messages"),
+    ],
+)
+async def test_error_response_raises(app: App, respx_mock: MockRouter, mocker, protocol: str, path: str):
+    """标准 HTTP 错误保留供应商的提示，并且只请求一次。"""
+    from src.plugins.llm.model_support import ProviderError
 
-    with pytest.raises(ProviderError, match="不支持的 API 格式"):
-        get_provider("gemini")
+    logger_warning = mocker.patch("src.plugins.llm.model_support.logger.warning")
+    message = "请求过于频繁"
+    if protocol == ANTHROPIC_MESSAGES:
+        payload = {
+            "type": "error",
+            "error": {"type": "rate_limit_error", "message": message},
+            "request_id": "req_test",
+        }
+    else:
+        payload = {
+            "error": {"type": "rate_limit_error", "message": message, "code": "rate_limit_exceeded", "param": None}
+        }
+    route = respx_mock.post(f"https://api.example.com{path}").respond(429, json=payload)
+
+    with pytest.raises(ProviderError, match=message):
+        await request_model(make_config(protocol))
+
+    assert route.call_count == 1
+    log_text = " ".join(str(item) for item in logger_warning.call_args_list)
+    assert "429" in log_text
+    assert message not in log_text
+
+
+def test_model_config_rejects_unknown_provider(app: App):
+    """配置拒绝未知接口。"""
+    from pydantic import ValidationError
+
+    from src.plugins.llm.config import ModelConfig
+
+    with pytest.raises(ValidationError, match="provider") as error:
+        ModelConfig.model_validate({"name": "test-model", "provider": "gemini"})
+    assert error.value.errors()[0]["type"] == "enum"
 
 
 def test_provider_names_use_explicit_enum(app: App):
-    """配置和注册表共享完整的 API 协议枚举。"""
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import PROVIDERS, ChatProvider, ProviderName, get_provider
+    """配置使用完整的 API 协议枚举，默认走 Chat Completions。"""
+    from src.plugins.llm.config import ModelConfig, ProviderName
 
     assert [item.value for item in ProviderName] == [
         OPENAI_CHAT_COMPLETIONS,
         OPENAI_RESPONSES,
         ANTHROPIC_MESSAGES,
-        "openai_images",
+        OPENAI_IMAGES,
     ]
-    # openai_images 只能生图，不注册为对话接口
-    assert set(PROVIDERS) == set(ProviderName) - {ProviderName.OPENAI_IMAGES}
     assert ModelConfig(name="default").provider is ProviderName.OPENAI_CHAT_COMPLETIONS
-    assert get_provider(ProviderName.OPENAI_CHAT_COMPLETIONS) is ChatProvider
 
 
 @pytest.mark.parametrize(
@@ -808,54 +1117,67 @@ def test_provider_names_use_explicit_enum(app: App):
         ("anthropic", ANTHROPIC_MESSAGES),
     ],
 )
-def test_legacy_provider_names_are_temporarily_supported(
+async def test_legacy_provider_names_are_temporarily_supported(
     app: App,
+    respx_mock: MockRouter,
     mocker,
     legacy_name: str,
     provider_name: str,
 ):
     """旧名称当前仍可用，但会提示在下个版本前迁移。"""
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import get_provider
-
     logger_warning = mocker.patch("src.plugins.llm.config.logger.warning")
+    route = mock_chat_reply(respx_mock, provider_name)
 
-    model = ModelConfig.model_validate({"name": "legacy", "provider": legacy_name})
+    config = make_config(legacy_name, name="legacy")
 
-    assert model.provider.value == provider_name
-    assert get_provider(legacy_name) is get_provider(provider_name)
+    assert config.provider.value == provider_name
     logger_warning.assert_called_once_with(
         "模型 Provider 配置已弃用（模型={}，旧值={}，新值={}，将在下个版本移除）",
         "legacy",
         legacy_name,
         provider_name,
     )
+    await request_model(config)
+    assert route.call_count == 1
 
 
-def test_endpoints(app: App):
-    """三种格式的请求地址各不相同"""
-    from src.plugins.llm.providers import AnthropicProvider, ChatProvider, ResponsesProvider
+@pytest.mark.parametrize(
+    ("provider_name", "path"),
+    [
+        (OPENAI_CHAT_COMPLETIONS, "chat/completions"),
+        (OPENAI_RESPONSES, "responses"),
+        (ANTHROPIC_MESSAGES, "v1/messages"),
+    ],
+)
+async def test_endpoints(app: App, respx_mock: MockRouter, provider_name: str, path: str):
+    """实际发送请求时保留代理服务的地址前缀。"""
+    base_url = "https://api.example.com/gateway/"
+    route = mock_chat_reply(respx_mock, provider_name, base_url=base_url)
 
-    assert ChatProvider(make_config(OPENAI_CHAT_COMPLETIONS)).endpoint == "https://api.example.com/chat/completions"
-    assert ResponsesProvider(make_config(OPENAI_RESPONSES)).endpoint == "https://api.example.com/responses"
-    assert AnthropicProvider(make_config(ANTHROPIC_MESSAGES)).endpoint == "https://api.example.com/v1/messages"
+    await request_model(make_config(provider_name, base_url=base_url))
+
+    assert str(route.calls.last.request.url) == base_url + path
 
 
 @respx.mock(assert_all_called=True)
 async def test_images_provider_generates(app: App, respx_mock: MockRouter):
     """生图模型通过 Image API 生成图片，请求体带上模型和输出参数。"""
-    import base64
-
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.providers import ImagesClient, ProviderName
+    from src.plugins.llm.config import ModelConfig, ProviderName
+    from src.plugins.llm.drawing import ImagesClient
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
     route = respx_mock.post("https://api.example.com/images/generations").mock(
         return_value=httpx.Response(
             200,
             json={
+                "created": 1,
                 "data": [{"b64_json": base64.b64encode(png).decode()}],
-                "usage": {"input_tokens": 3, "output_tokens": 4},
+                "usage": {
+                    "input_tokens": 3,
+                    "input_tokens_details": {"image_tokens": 0, "text_tokens": 3},
+                    "output_tokens": 4,
+                    "total_tokens": 7,
+                },
             },
         )
     )
@@ -872,7 +1194,8 @@ async def test_images_provider_generates(app: App, respx_mock: MockRouter):
     payload = json.loads(route.calls[0].request.content)
     assert payload == {"model": "gpt-image-2.5-sunburst", "prompt": "一只猫", "size": "1024x1024"}
     assert result.images[0].data == png
-    assert result.images[0].mimetype == "image/png"
+    assert result.images[0].media_type == "image/png"
+    assert result.usage is not None
     assert result.usage.input_tokens == 3
     assert result.usage.output_tokens == 4
 
@@ -885,146 +1208,133 @@ async def test_images_provider_generates(app: App, respx_mock: MockRouter):
         (ANTHROPIC_MESSAGES, {"type": "tool", "name": "generate_image"}),
     ],
 )
-def test_force_tool_choice_payload(app: App, provider_name: str, expected: object):
+async def test_force_tool_choice_payload(app: App, respx_mock: MockRouter, provider_name: str, expected: object):
     """三种对话协议都能把工具选择强制到指定函数。"""
-    from src.plugins.llm.providers import get_provider
-    from src.plugins.llm.schemas import ForceTool, Message, ToolParam
+    tool = ToolDefinition(
+        name="generate_image", description="画图", parameters_json_schema={"type": "object", "properties": {}}
+    )
+    route = mock_chat_reply(respx_mock, provider_name)
+    await request_model(
+        make_config(provider_name),
+        [ModelRequest([UserPromptPart("画猫")])],
+        tools=[tool, weather_tool()],
+        settings=ModelSettings(tool_choice=["generate_image"]),
+    )
+    assert json.loads(route.calls.last.request.content)["tool_choice"] == expected
 
-    tools = [ToolParam(name="generate_image", description="画图", parameters={"type": "object", "properties": {}})]
-    provider = get_provider(provider_name)(make_config(provider_name))
-    payload = provider.build_payload([Message.user("画猫")], tools, tool_choice=ForceTool("generate_image"))
-    assert payload["tool_choice"] == expected
 
-
-def test_responses_extra_body_tools_validation_and_merge(app: App):
+async def test_responses_extra_body_tools_validation_and_merge(app: App, respx_mock: MockRouter):
     """extra_body.tools 必须是数组，并和函数工具合并下发。"""
-    from src.plugins.llm.providers import ProviderError, ResponsesProvider
-    from src.plugins.llm.schemas import Message, ToolParam
+    from src.plugins.llm.model_support import ProviderError
 
-    invalid = ResponsesProvider(make_config(OPENAI_RESPONSES, extra_body={"tools": {}}))
+    invalid = make_config(OPENAI_RESPONSES, extra_body={"tools": {}})
     with pytest.raises(ProviderError, match="工具数组"):
-        invalid.build_payload([Message.user("你好")])
+        await request_model(invalid)
+    assert not respx_mock.calls
 
-    tools = [ToolParam(name="get_weather", description="天气", parameters={"type": "object"})]
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES, extra_body={"tools": [{"type": "web_search"}]}))
-    payload = provider.build_payload([Message.user("你好")], tools)
-    assert [item["type"] for item in payload["tools"]] == ["function", "web_search"]
+    config = make_config(OPENAI_RESPONSES, extra_body={"tools": [{"type": "web_search"}]})
+    route = mock_chat_reply(respx_mock, OPENAI_RESPONSES)
+    await request_model(config, tools=[weather_tool()])
+    payload = json.loads(route.calls.last.request.content)
+    assert {item["type"] for item in payload["tools"]} == {"function", "web_search"}
 
 
-def test_responses_parse_response_terminal_status(app: App):
-    """失败、取消和工具参数不完整的响应要明确报错。"""
-    from src.plugins.llm.providers import ProviderError, ResponsesProvider
+@pytest.mark.parametrize(
+    ("status", "fields", "match"),
+    [
+        ("failed", {"error": {"code": "server_error", "message": "响应生成失败"}}, "响应生成失败"),
+        ("cancelled", {}, "取消|失败"),
+        (
+            "incomplete",
+            {
+                "output": [responses_function_call('{"city":"成都"}', status="incomplete")],
+                "incomplete_details": {"reason": "max_output_tokens"},
+            },
+            "工具调用尚未完成",
+        ),
+    ],
+)
+async def test_responses_terminal_status_raises(
+    app: App, respx_mock: MockRouter, status: str, fields: dict, match: str
+):
+    """失败、取消或未完成的工具调用不能作为正常回复返回。"""
+    from src.plugins.llm.model_support import ProviderError
 
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES))
-    with pytest.raises(ProviderError, match="失败或已取消"):
-        provider.parse_response({"status": "failed"})
-    with pytest.raises(ProviderError, match="失败或已取消"):
-        provider.parse_response({"status": "cancelled"})
-    with pytest.raises(ProviderError, match="工具调用尚未完成"):
-        provider.parse_response(
-            {"status": "incomplete", "output": [{"type": "function_call", "name": "get_weather", "arguments": "{}"}]}
-        )
+    payload = make_responses_reply(status=status, **fields)
+    respx_mock.post("https://api.example.com/responses").respond(200, json=payload)
+    with pytest.raises(ProviderError, match=match):
+        await request_model(make_config(OPENAI_RESPONSES))
 
 
 @respx.mock(assert_all_called=True)
-async def test_responses_stream_terminal_snapshot_with_refusal(app: App, respx_mock: MockRouter):
-    """结束事件带完整快照时以快照为准，拒绝内容并入正文。"""
-    from src.plugins.llm.providers import ResponsesProvider
+async def test_responses_stream_returns_refusal(app: App, respx_mock: MockRouter):
+    """Responses 流式拒绝提供可显示的文本与标准结束原因。"""
+    from src.plugins.llm.model import response_completion
 
-    chunks = [
-        'event: response.refusal.delta\ndata: {"delta":"不能"}\n\n',
-        'event: response.completed\ndata: {"response":{"model":"m","status":"completed","output":['
-        '{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"不能"}]}]}}\n\n',
-    ]
-    respx_mock.post("https://api.example.com/responses").mock(return_value=httpx.Response(200, text="".join(chunks)))
+    part = {"type": "refusal", "refusal": "不能"}
+    item = {**responses_text(""), "content": [part]}
+    block = {"item_id": "msg_1", "output_index": 0, "content_index": 0}
+    respx_mock.post("https://api.example.com/responses").mock(
+        return_value=responses_stream(
+            responses_created(),
+            (
+                "response.output_item.added",
+                {"output_index": 0, "item": {**item, "status": "in_progress", "content": []}},
+            ),
+            ("response.content_part.added", {**block, "part": {**part, "refusal": ""}}),
+            ("response.refusal.delta", {**block, "delta": "不"}),
+            ("response.refusal.delta", {**block, "delta": "能"}),
+            ("response.refusal.done", {**block, "refusal": "不能"}),
+            ("response.content_part.done", {**block, "part": part}),
+            ("response.output_item.done", {"output_index": 0, "item": item}),
+            ("response.completed", {"response": make_responses_reply([item])}),
+        )
+    )
 
-    completion = await ResponsesProvider(make_config(OPENAI_RESPONSES, stream=True)).chat(make_messages())
-    assert completion.content == "不能"
+    response = await request_model(make_config(OPENAI_RESPONSES, stream=True))
+    assert response_completion(response).content == "不能"
+    assert response.finish_reason == "content_filter"
 
 
 @respx.mock(assert_all_called=True)
 async def test_responses_stream_without_terminal_event_raises(app: App, respx_mock: MockRouter):
     """只收到分片、没有结束事件时不能把半截内容当成功。"""
-    from src.plugins.llm.providers import ProviderError, ResponsesProvider
+    from src.plugins.llm.model_support import ProviderError
 
-    chunks = ['event: response.output_text.delta\ndata: {"delta":"半截"}\n\n']
-    respx_mock.post("https://api.example.com/responses").mock(return_value=httpx.Response(200, text="".join(chunks)))
+    respx_mock.post("https://api.example.com/responses").mock(
+        return_value=responses_stream(responses_created(), *responses_text_events("半截", done=False))
+    )
 
-    with pytest.raises(ProviderError, match="流式响应中断"):
-        await ResponsesProvider(make_config(OPENAI_RESPONSES, stream=True)).chat(make_messages())
-
-
-@respx.mock(assert_all_called=True)
-async def test_responses_incomplete_with_tool_calls_raises(app: App, respx_mock: MockRouter):
-    """不完整响应里出现工具调用时整轮报错，避免执行半截参数。"""
-    from src.plugins.llm.providers import ProviderError, ResponsesProvider
-
-    chunks = [
-        'event: response.output_item.done\ndata: {"output_index":0,"item":{"type":"function_call",'
-        '"id":"fc_1","call_id":"call_1","name":"get_weather","arguments":"{}"}}\n\n',
-        'event: response.incomplete\ndata: {"response":{"status":"incomplete"}}\n\n',
-    ]
-    respx_mock.post("https://api.example.com/responses").mock(return_value=httpx.Response(200, text="".join(chunks)))
-
-    with pytest.raises(ProviderError, match="工具调用尚未完成"):
-        await ResponsesProvider(make_config(OPENAI_RESPONSES, stream=True)).chat(make_messages())
+    with pytest.raises(ProviderError, match="未完成"):
+        await request_model(make_config(OPENAI_RESPONSES, stream=True))
 
 
-def test_responses_image_generation_call_parses_and_rejects(app: App):
-    """解析图片生成结果，损坏的 base64 要转成明确的错误。"""
-    import base64
-
-    from src.plugins.llm.providers import ProviderError, ResponsesProvider
+async def test_responses_image_generation_call_parses_and_validates_image(app: App, respx_mock: MockRouter):
+    """Responses 的图片结果保留图片字节，图片格式异常会报错。"""
+    from src.plugins.llm.model_support import ProviderError
+    from src.plugins.llm.responses_model import responses_images
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES))
-    completion = provider.parse_response(
-        {"status": "completed", "output": [{"type": "image_generation_call", "result": base64.b64encode(png).decode()}]}
+    valid = make_responses_reply([responses_image(base64.b64encode(png).decode())])
+    corrupt = make_responses_reply([responses_image(base64.b64encode(b"not-an-image").decode())])
+    respx_mock.post("https://api.example.com/responses").mock(
+        side_effect=[httpx.Response(200, json=valid), httpx.Response(200, json=corrupt)]
     )
-    assert completion.images[0].data == png
+
+    config = make_config(OPENAI_RESPONSES)
+    response = await request_model(config)
+    assert any(isinstance(part, FilePart) and part.content.data == png for part in response.parts)
+    assert responses_images(response).images[0].data == png
     with pytest.raises(ProviderError, match="数据无效"):
-        provider.parse_response({"status": "completed", "output": [{"type": "image_generation_call", "result": "@@@"}]})
+        responses_images(await request_model(config))
 
 
-def test_responses_invalid_tool_arguments_raise(app: App):
-    """工具参数不是 JSON 对象时直接报错，不再静默当成空参数。"""
-    from src.plugins.llm.providers import ProviderError, ResponsesProvider
-
-    provider = ResponsesProvider(make_config(OPENAI_RESPONSES))
-    with pytest.raises(ProviderError, match="无效 JSON"):
-        provider.parse_response(
-            {"status": "completed", "output": [{"type": "function_call", "id": "c", "name": "f", "arguments": "oops"}]}
-        )
-    with pytest.raises(ProviderError, match="JSON 对象"):
-        provider.parse_response(
-            {"status": "completed", "output": [{"type": "function_call", "id": "c", "name": "f", "arguments": "[]"}]}
-        )
-
-
-async def test_sse_top_level_not_object_raises(app: App):
-    """SSE 的 JSON 顶层不是对象时报错，而不是当成响应用。"""
-    from src.plugins.llm.providers import ProviderError
-    from src.plugins.llm.providers.base import iter_sse
-
-    with pytest.raises(ProviderError, match="顶层不是对象"):
-        async for _ in iter_sse(httpx.Response(200, text="data: []\n\n")):
-            pass
-
-
-async def test_sse_flushes_event_without_trailing_blank_line(app: App):
-    """连接在最后一个事件后直接关闭时也要把事件交出去。"""
-    from src.plugins.llm.providers.base import iter_sse
-
-    events = [item async for item in iter_sse(httpx.Response(200, text='event: custom\ndata: {"a": 1}'))]
-    assert events == [("custom", {"a": 1})]
-
-
-def test_images_provider_is_not_chat_provider(app: App):
+async def test_images_provider_is_not_chat_provider(app: App):
     """openai_images 只能生图，按对话接口取用时直接报错。"""
-    from src.plugins.llm.providers import ProviderError, get_provider
+    from src.plugins.llm.model_support import ProviderError
 
     with pytest.raises(ProviderError, match="只能生图，不能对话"):
-        get_provider(OPENAI_IMAGES)
+        await request_model(make_config(OPENAI_IMAGES))
 
 
 def test_capabilities_must_match_provider(app: App):
@@ -1047,19 +1357,13 @@ def test_capabilities_must_match_provider(app: App):
 @respx.mock(assert_all_called=True)
 async def test_generate_images_with_responses_model(app: App, respx_mock: MockRouter):
     """既能对话又能生图的 Responses 模型，通过强制原生 image_generation 工具生图。"""
-    import base64
-
-    from src.plugins.llm.providers import generate_images
+    from src.plugins.llm.drawing import generate_images
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
     route = respx_mock.post("https://api.example.com/responses").mock(
         return_value=httpx.Response(
             200,
-            json={
-                "status": "completed",
-                "output": [{"type": "image_generation_call", "result": base64.b64encode(png).decode()}],
-                "usage": {"input_tokens": 5, "output_tokens": 6},
-            },
+            json=make_responses_reply([responses_image(base64.b64encode(png).decode())], usage=responses_usage(5, 6)),
         )
     )
     config = make_config(
@@ -1070,9 +1374,11 @@ async def test_generate_images_with_responses_model(app: App, respx_mock: MockRo
     result = await generate_images(config, "一只猫")
 
     payload = json.loads(route.calls[0].request.content)
-    assert payload["tools"] == [{"type": "web_search"}, {"type": "image_generation"}]
+    assert {tool["type"] for tool in payload["tools"]} == {"web_search", "image_generation"}
     assert payload["tool_choice"] == {"type": "image_generation"}
+    assert payload["store"] is False
     assert [image.data for image in result.images] == [png]
+    assert result.usage is not None
     assert result.usage.output_tokens == 6
     # 不修改原配置
     assert config.extra_body == {"tools": [{"type": "web_search"}]}
@@ -1081,44 +1387,39 @@ async def test_generate_images_with_responses_model(app: App, respx_mock: MockRo
 @respx.mock(assert_all_called=True)
 async def test_generate_images_requires_image_output(app: App, respx_mock: MockRouter):
     """Responses 模型只回了文字、没有图片时报错。"""
-    from src.plugins.llm.providers import ProviderError, generate_images
+    from src.plugins.llm.drawing import generate_images
+    from src.plugins.llm.model_support import ProviderError
 
     respx_mock.post("https://api.example.com/responses").mock(
-        return_value=httpx.Response(200, json={"status": "completed", "output": []})
+        return_value=httpx.Response(200, json=make_responses_reply([responses_text("这里只回复了文字")]))
     )
     config = make_config(OPENAI_RESPONSES, capabilities={"text", "image_generation"})
     with pytest.raises(ProviderError, match="没有生成图片"):
         await generate_images(config, "一只猫")
 
 
-@pytest.mark.parametrize(
-    ("payload", "match"),
-    [
-        ({"data": []}, "没有返回图片数据"),
-        ({"data": [{}]}, "没有返回 base64"),
-        ({"data": [{"b64_json": "@@@"}]}, "数据无效"),
-    ],
-)
 @respx.mock(assert_all_called=True)
-async def test_images_provider_generation_errors(app: App, respx_mock: MockRouter, payload: dict, match: str):
-    """图片接口返回异常数据时给出可读的错误。"""
-    from src.plugins.llm.providers import ImagesClient, ProviderError
+async def test_images_provider_generation_error(app: App, respx_mock: MockRouter):
+    """图片接口报告的标准 HTTP 错误提示会保留下来。"""
+    from src.plugins.llm.drawing import ImagesClient
+    from src.plugins.llm.model_support import ProviderError
 
-    respx_mock.post("https://api.example.com/images/generations").mock(return_value=httpx.Response(200, json=payload))
-    with pytest.raises(ProviderError, match=match):
+    respx_mock.post("https://api.example.com/images/generations").respond(
+        400,
+        json={"error": {"message": "不支持的尺寸", "type": "invalid_request_error", "param": "size", "code": None}},
+    )
+    with pytest.raises(ProviderError, match="不支持的尺寸"):
         await ImagesClient(make_config(OPENAI_IMAGES)).generate("一只猫")
 
 
 @respx.mock(assert_all_called=True)
 async def test_images_provider_without_usage_and_session_affinity(app: App, respx_mock: MockRouter):
     """区分未返回用量与明确的零用量，并发送会话头。"""
-    import base64
-
-    from src.plugins.llm.providers import ImagesClient
+    from src.plugins.llm.drawing import ImagesClient
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
     route = respx_mock.post("https://api.example.com/images/generations").mock(
-        return_value=httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(png).decode()}]})
+        return_value=httpx.Response(200, json={"created": 1, "data": [{"b64_json": base64.b64encode(png).decode()}]})
     )
     provider = ImagesClient(make_config(OPENAI_IMAGES), session_affinity="test-affinity")
     result = await provider.generate("一只猫")
@@ -1128,12 +1429,13 @@ async def test_images_provider_without_usage_and_session_affinity(app: App, resp
 
 async def test_images_provider_network_errors(app: App, respx_mock: MockRouter):
     """超时和连接错误都要转成 ProviderError。"""
-    from src.plugins.llm.providers import ImagesClient, ProviderError
+    from src.plugins.llm.drawing import ImagesClient
+    from src.plugins.llm.model_support import ProviderError
 
     respx_mock.post("https://api.example.com/images/generations").mock(side_effect=httpx.ReadTimeout("slow"))
     with pytest.raises(ProviderError, match="超时"):
         await ImagesClient(make_config(OPENAI_IMAGES)).generate("一只猫")
 
     respx_mock.post("https://api.example.com/images/generations").mock(side_effect=httpx.ConnectError("boom"))
-    with pytest.raises(ProviderError, match="请求失败"):
+    with pytest.raises(ProviderError, match="无法连接图片生成服务"):
         await ImagesClient(make_config(OPENAI_IMAGES)).generate("一只猫")

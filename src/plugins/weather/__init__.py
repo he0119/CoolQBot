@@ -1,20 +1,37 @@
 """天气插件"""
 
+from typing import TYPE_CHECKING
+
 from nonebot import require
 from nonebot.adapters import Bot, Event
 from nonebot.plugin import PluginMetadata, inherit_supported_adapters
 from nonebot.typing import T_State
 
 require("nonebot_plugin_alconna")
-require("src.plugins.llm")
 from nonebot_plugin_alconna import Alconna, Args, CommandMeta, Match, MultiVar, on_alconna
 from nonebot_plugin_alconna.builtins.extensions.discord import DiscordSlashExtension
 from nonebot_plugin_alconna.builtins.extensions.telegram import TelegramSlashExtension
 
-from src.plugins.llm.tools import registry
-
 from .eorzean_api import eorzean_weather
 from .heweather_api import heweather
+
+if TYPE_CHECKING:
+    from pydantic_ai import Tool
+
+
+def llm_tools() -> "list[Tool[None]]":
+    from pydantic_ai import Tool
+
+    return [
+        Tool(
+            get_weather_of_location,
+            name="query_weather",
+            description="查询现实城市或最终幻想 XIV 艾欧泽亚地区的天气",
+            docstring_format="google",
+            require_parameter_descriptions=True,
+        )
+    ]
+
 
 __plugin_meta__ = PluginMetadata(
     name="天气",
@@ -30,6 +47,7 @@ __plugin_meta__ = PluginMetadata(
 如果查询结果不对，还可以指定城市所属行政区划
 /weather 西安 黑龙江""",
     supported_adapters=inherit_supported_adapters("nonebot_plugin_alconna"),
+    extra={"llm_tools": llm_tools},
 )
 
 weather_cmd = on_alconna(
@@ -68,7 +86,6 @@ async def weather_handle(location: tuple[str, ...]):
     await weather_cmd.finish(weather_report)
 
 
-@registry.register("query_weather", "查询现实城市或最终幻想 XIV 艾欧泽亚地区的天气")
 async def get_weather_of_location(location: str, adm: str | None = None) -> str:
     """根据城市名与城市所属行政区划获取天气数据
 

@@ -19,16 +19,16 @@ from ...data_source import (
     get_zssm_model_name,
     get_zssm_vision_model_name,
 )
-from ...handler import LLMHandler
-from ...providers import ProviderError
+from ...model_support import ProviderError
 from ...reply import ReplySender, send_reaction, split_content
 from ...rules import NON_PRIVATE_RULE
 from .data_source import (
     build_user_prompt,
     describe_images,
+    extract_urls,
     fetch_images,
     format_explain_response,
-    load_resources,
+    message_link_tool,
     resolve_vision_fallback,
 )
 
@@ -128,10 +128,12 @@ async def zssm_handle(
     )
     await send_reaction("thinking", message_id=msg_id)
     stage = "输入准备"
+    from ...handler import LLMHandler
+
     handler: LLMHandler | None = None
     try:
         image_contents = await fetch_images(images, event, bot, state)
-        resources = await load_resources(target, focus)
+        urls = extract_urls(target, focus)[: max(0, plugin_config.zssm_max_resources)]
         image_descriptions = ""
         vision_completion = None
         final_images = image_contents or None
@@ -144,7 +146,7 @@ async def zssm_handle(
             target,
             focus,
             len(image_contents),
-            resources,
+            urls,
             image_descriptions,
         )
         stage = "解释模型请求"
@@ -154,13 +156,13 @@ async def zssm_handle(
             enable_tools=use_agent.result,
         )
         logger.info(
-            "解释模式调用模型（会话={}，模型={}，直传图片={}，外部资源={}）",
+            "解释模式调用模型（会话={}，模型={}，直传图片={}，候选链接={}）",
             handler.log_id,
             model_name,
             len(final_images or []),
-            len(resources),
+            len(urls),
         )
-        completion = await handler.ask(user_prompt, final_images)
+        completion = await handler.ask(user_prompt, final_images, extra_tools=[message_link_tool(urls)] if urls else [])
         logger.info("解释模式模型调用完成（会话={}，模型={}）", handler.log_id, completion.model)
         stage = "响应解析"
         if vision_completion:
@@ -168,7 +170,7 @@ async def zssm_handle(
             completion.elapsed_seconds += vision_completion.elapsed_seconds
             completion.model = f"{vision_completion.model}→{completion.model}"
         content_text, _ = split_content(completion)
-        completion.message.content = format_explain_response(content_text)
+        completion.content = format_explain_response(content_text)
     except (ProviderError, ValueError) as e:
         logger.warning(
             "解释模式失败（会话={}，模型={}，阶段={}，错误类型={}，错误={}）",

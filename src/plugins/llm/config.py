@@ -24,8 +24,24 @@ from pydantic import (
     model_validator,
 )
 
-from .providers import LEGACY_PROVIDER_NAMES, ProviderName
 from .quota import QuotaConfig
+
+
+class ProviderName(StrEnum):
+    """支持的大模型 API 协议。"""
+
+    OPENAI_CHAT_COMPLETIONS = "openai_chat_completions"
+    OPENAI_RESPONSES = "openai_responses"
+    ANTHROPIC_MESSAGES = "anthropic_messages"
+    OPENAI_IMAGES = "openai_images"
+
+
+LEGACY_PROVIDER_NAMES: dict[str, ProviderName] = {
+    "chat": ProviderName.OPENAI_CHAT_COMPLETIONS,
+    "responses": ProviderName.OPENAI_RESPONSES,
+    "anthropic": ProviderName.ANTHROPIC_MESSAGES,
+}
+"""当前版本临时兼容的旧 Provider 名称。"""
 
 
 class ModelCapability(StrEnum):
@@ -169,15 +185,9 @@ class ScopedConfig(BaseModel):
     request_notice_interval: float = Field(default=60.0, gt=0)
     """Agent 请求仍未完成时重复发送等待提示的间隔秒数"""
     web_search_max_results: int = Field(default=5, ge=1, le=10)
-    """网页搜索单次允许返回的最大结果数"""
+    """单次网页搜索的结果数上限，由配置决定"""
     web_search_timeout: int = Field(default=10, gt=0)
     """网页搜索超时时间（秒）"""
-    web_search_region: str = "wt-wt"
-    """网页搜索区域代码，wt-wt 表示不限定区域"""
-    web_search_safesearch: Literal["on", "moderate", "off"] = "moderate"
-    """网页搜索安全过滤级别"""
-    web_search_backend: str = "auto"
-    """网页搜索后端，默认由 ddgs 自动选择"""
     web_fetch_max_bytes: int = Field(
         default=10 * 1024 * 1024,
         gt=0,
@@ -206,12 +216,7 @@ class ScopedConfig(BaseModel):
         default=None,
         validation_alias=AliasChoices("web_proxy", "zssm_resource_proxy"),
     )
-    """网页搜索、web_fetch 与解释模式下载网页或 PDF 使用的代理"""
-    web_fetch_fake_ip_ranges: list[str] = Field(
-        default_factory=list,
-        validation_alias=AliasChoices("web_fetch_fake_ip_ranges", "zssm_resource_fake_ip_ranges"),
-    )
-    """web_fetch 与解释模式允许的代理 fake-ip 网段；不放宽 URL 中直接填写的 IP"""
+    """仅供网页搜索使用的代理地址"""
     zssm_max_images: int = 2
     """解释模式单次允许的最大图片数量"""
     zssm_max_image_bytes: int = 10 * 1024 * 1024
