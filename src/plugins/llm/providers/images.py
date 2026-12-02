@@ -10,7 +10,13 @@ import base64
 import binascii
 from typing import TYPE_CHECKING, Any
 
-import httpx
+import httpx2
+from openai import APIConnectionError, APIResponseValidationError, APIStatusError, APITimeoutError, AsyncOpenAI
+from pydantic_ai import ImageGenerator
+from pydantic_ai.exceptions import ModelAPIError, ModelConnectionError, ModelTimeoutError, UnexpectedModelBehavior
+from pydantic_ai.images.openai import OpenAIImageGenerationModel, OpenAIImageGenerationSettings
+from pydantic_ai.models import check_allow_model_requests
+from pydantic_ai.providers.openai import OpenAIProvider
 
 from ..schemas import ImageContent, Usage
 from .base import USER_AGENT, ImageResponseError, ProviderError, _decode_json_response, raise_for_error
@@ -33,11 +39,14 @@ from .openai_image_limits import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from pydantic_ai import ImageGenerationResult
+
     from ..config import ModelConfig
     from ..schemas import Message
 
 
 _EDIT_INPUTS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
+_LEGACY_GENERATION_MODELS = frozenset({"dall-e-2", "dall-e-3"})
 _EDIT_FIELDS = frozenset(
     {
         "background",
@@ -154,22 +163,9 @@ class ImagesClient:
     async def generate(self, prompt: str, *, options: ImageRequestOptions = ImageRequestOptions()) -> GeneratedImages:
         """按提示词生成图片。"""
         payload = self._request_parameters(options)
-        payload.update(model=self.config.model, prompt=prompt)
-        try:
-            async with httpx.AsyncClient(proxy=self.config.proxy) as client:
-                response = await client.post(
-                    self.endpoint,
-                    headers=self.build_headers(),
-                    json=payload,
-                    timeout=self.config.timeout,
-                )
-        except httpx.TimeoutException as e:
-            raise ProviderError("图片生成请求超时，请稍后重试") from e
-        except httpx.HTTPError as e:
-            raise ProviderError(f"图片生成请求失败：{e}") from e
-        data = _decode_json_response(response)
-        raise_for_error(data, response.status_code)
-        return self._parse_images(data)
+        payload.pop("model", None)
+        payload.pop("prompt", None)
+        return await self._request_images(prompt, payload)
 
     async def edit(
         self, prompt: str, references: Sequence[ImageContent], *, options: ImageRequestOptions = ImageRequestOptions()
@@ -187,27 +183,123 @@ class ImagesClient:
                 raise ProviderError(f"第 {index} 张参考图格式不受支持；请使用 PNG、JPEG 或 WebP 静态图片")
             if len(reference.data) >= 50_000_000:
                 raise ProviderError(f"第 {index} 张参考图须小于 50 MB")
-            files.append(("image[]", (f"reference-{index}.{extension}", reference.data, reference.mimetype)))
+            files.append((f"reference-{index}.{extension}", reference.data, reference.mimetype))
         form = {key: value for key, value in parameters.items() if key in _EDIT_FIELDS and value is not None}
-        form.update(model=self.config.model, prompt=prompt)
+        return await self._request_images(prompt, form, files=files)
+
+    def _native_settings(self, parameters: dict[str, Any]) -> OpenAIImageGenerationSettings:
+        remaining = parameters.copy()
+        settings = OpenAIImageGenerationSettings(extra_body=remaining)
+        size = remaining.get("size")
+        if isinstance(size, str):
+            remaining.pop("size")
+            if size and size != "auto" and uses_official_image_api(self.config.base_url, self.config.model):
+                width, height = size.split("x", 1)
+                settings["dimensions"] = (int(width), int(height))
+            else:
+                settings["openai_size"] = size
+        if (output_format := remaining.get("output_format")) in ("png", "jpeg", "webp"):
+            settings["openai_output_format"] = output_format
+            remaining.pop("output_format")
+        if (quality := remaining.get("quality")) in ("auto", "low", "medium", "high", "xhigh", "max"):
+            settings["openai_quality"] = quality
+            remaining.pop("quality")
+        if type(compression := remaining.get("output_compression")) is int:
+            settings["openai_output_compression"] = compression
+            remaining.pop("output_compression")
+        return settings
+
+    async def _request_images(
+        self, prompt: str, parameters: dict[str, Any], *, files: list[tuple[str, bytes, str]] | None = None
+    ) -> GeneratedImages:
+        check_allow_model_requests()
+        # 框架不识别 GIF，不支持 DALL·E，并且改图的 multipart 文件名不可配置。
+        native = (
+            files is None
+            and parameters.get("output_format") != "gif"
+            and self.config.model not in _LEGACY_GENERATION_MODELS
+            and bool(prompt.strip())
+        )
+        operation = "图片编辑" if files else "图片生成"
         headers = self.build_headers()
-        headers.pop("Content-Type")  # HTTPX supplies the multipart boundary.
+        if files:
+            headers.pop("Content-Type")  # SDK 为改图表单设置 multipart 边界。
+
+        async def prepare_request(request: httpx2.Request) -> None:
+            for name in ("Authorization", "OpenAI-Organization", "OpenAI-Project", "X-Session-Affinity"):
+                request.headers.pop(name, None)
+            request.headers.update(headers)
+
+        data: dict[str, Any] | None = None
+        result: ImageGenerationResult | None = None
+
+        async def inspect_response(response: httpx2.Response) -> None:
+            nonlocal data
+            await response.aread()
+            # 保留框架结果中没有的用量报告状态，以及兼容网关的 HTTP 200 错误。
+            data = self._read_response(response)
+
+        hooks = {"request": [prepare_request], "response": [inspect_response] if native else []}
         try:
-            async with httpx.AsyncClient(proxy=self.config.proxy) as client:
-                response = await client.post(
-                    f"{self.config.base_url.rstrip('/')}/images/edits",
-                    headers=headers,
-                    data=form,
-                    files=files,
+            async with httpx2.AsyncClient(proxy=self.config.proxy, event_hooks=hooks) as http_client:
+                sdk = AsyncOpenAI(
+                    # 密钥留空的网关仍可调用，实际请求不带占位密钥。
+                    api_key=self.config.api_key or "api-key-not-set",
+                    base_url=self.config.base_url.rstrip("/"),
+                    http_client=http_client,
+                    max_retries=0,
                     timeout=self.config.timeout,
+                    # SDK 默认可能把缺少必填字段的响应交给框架，导致它读取不存在的属性。
+                    _strict_response_validation=native,
                 )
-        except httpx.TimeoutException as e:
-            raise ProviderError("图片编辑请求超时，请稍后重试") from e
-        except httpx.HTTPError as e:
-            raise ProviderError(f"图片编辑请求失败：{e}") from e
+                if native:
+                    generator = ImageGenerator(
+                        OpenAIImageGenerationModel(self.config.model, provider=OpenAIProvider(openai_client=sdk))
+                    )
+                    result = await generator.generate(prompt, settings=self._native_settings(parameters))
+                else:
+                    images = sdk.images.with_raw_response
+                    if files:
+                        raw = await images.edit(
+                            image=files, model=self.config.model, prompt=prompt, extra_body=parameters
+                        )
+                    else:
+                        raw = await images.generate(model=self.config.model, prompt=prompt, extra_body=parameters)
+                    data = self._read_response(raw.http_response)
+        except APIStatusError as e:
+            data = self._read_response(e.response)
+        except (APITimeoutError, ModelTimeoutError, httpx2.TimeoutException) as e:
+            raise ProviderError(f"{operation}请求超时，请稍后重试") from e
+        except (APIConnectionError, ModelConnectionError, httpx2.HTTPError) as e:
+            error = (e.__cause__ or e) if isinstance(e, ModelConnectionError) else e
+            cause = error.__cause__
+            if isinstance(cause, ProviderError):
+                raise cause from None
+            raise ProviderError(f"{operation}请求失败：{cause or error}") from e
+        except (APIResponseValidationError, ModelAPIError, UnexpectedModelBehavior) as e:
+            if data is None:
+                raise ProviderError(f"{operation}请求失败") from e
+            # 部分网关省略标准字段，服务也可能返回未预期的 GIF。只解析已收到的响应。
+
+        assert data is not None
+        if result is None:
+            return self._parse_images(data)
+        usage = self._parse_usage(data.get("usage"))
+        try:
+            output = [ImageContent.from_bytes(image.content.data) for image in result.images]
+        except ValueError as e:
+            raise ImageResponseError("生成图片的数据无效或格式不受支持", usage) from e
+        return GeneratedImages(images=output, usage=usage)
+
+    def _read_response(self, response: httpx2.Response) -> dict[str, Any]:
         data = _decode_json_response(response)
-        raise_for_error(data, response.status_code)
-        return self._parse_images(data)
+        try:
+            raise_for_error(data, response.status_code)
+        except ProviderError as error:
+            if (usage := self._parse_usage(data.get("usage"))) is not None:
+                raise ImageResponseError(str(error), usage) from error
+            raise
+        return data
 
     def _parse_images(self, data: dict[str, Any]) -> GeneratedImages:
         usage = self._parse_usage(data.get("usage"))

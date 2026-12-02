@@ -385,15 +385,15 @@ async def test_zssm_render_option_sends_markdown_image(
     )
 
 
-async def test_zssm_logs_provider_failure_as_warning(app: App, zssm_model, mocker):
-    """可预期的上游协议错误记录阶段和详情，但不输出异常堆栈。"""
+async def test_zssm_logs_provider_failure_as_warning(app: App, zssm_model, mocker, respx_mock: MockRouter):
+    """模型服务报错时记录阶段和详情，但不输出异常堆栈。"""
     from src.plugins.llm.plugins.zssm import zssm_cmd
     from src.plugins.llm.providers import ProviderError
 
-    error = ProviderError("服务返回无效 JSON（HTTP 502，Content-Type=text/html，响应 0 字节）")
-    handler = mocker.Mock(log_id="abcd1234")
-    handler.ask = mocker.AsyncMock(side_effect=error)
-    mocker.patch("src.plugins.llm.plugins.zssm.LLMHandler", return_value=handler)
+    detail = "模型服务暂时无法处理请求"
+    route = respx_mock.post("https://api.example.com/chat/completions").respond(
+        502, json={"error": {"message": detail}}
+    )
     zssm_logger = mocker.patch("src.plugins.llm.plugins.zssm.logger")
 
     async with app.test_matcher() as ctx:
@@ -404,14 +404,19 @@ async def test_zssm_logs_provider_failure_as_warning(app: App, zssm_model, mocke
         ctx.receive_event(bot, event)
         ctx.should_call_send(
             event,
-            Message(MessageSegment.reply(1)) + f"解释失败：{error}",
+            Message(MessageSegment.reply(1)) + f"解释失败：{detail}",
             True,
         )
         ctx.should_finished(zssm_cmd)
 
+    assert route.call_count == 1
+    session = route.calls[0].request.headers["X-Session-Affinity"][:8]
+    error = zssm_logger.warning.call_args.args[-1]
+    assert isinstance(error, ProviderError)
+    assert str(error) == detail
     zssm_logger.warning.assert_called_once_with(
         "解释模式失败（会话={}，模型={}，阶段={}，错误类型={}，错误={}）",
-        "abcd1234",
+        session,
         "test-model",
         "解释模型请求",
         "ProviderError",
@@ -584,7 +589,9 @@ async def test_vision_model_describes_images(app: App, respx_mock: MockRouter, z
     assert "tools" not in payload
     assert payload["messages"][0]["role"] == "system"
     assert payload["messages"][1]["content"][0]["type"] == "text"
-    assert payload["messages"][1]["content"][1]["type"] == "image_url"
+    picture = payload["messages"][1]["content"][1]
+    assert picture["type"] == "image_url"
+    assert picture["image_url"]["url"] == image.to_data_uri()
 
 
 def test_model_capability_selects_single_or_two_stage_vision(app: App, mocker):

@@ -14,7 +14,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from .anthropic import AnthropicProvider
-from .base import ImageResponseError, Provider, ProviderError, iter_sse
+from .base import ImageResponseError, Provider, ProviderError
 from .chat import ChatProvider
 from .image_options import GeneratedImages, ImageCapabilities, ImageRequestOptions
 from .images import ImagesClient
@@ -145,6 +145,5 @@ __all__ = [
     "get_image_capabilities",
     "get_provider",
     "image_options_error",
-    "iter_sse",
     "prepare_chat_model",
 ]

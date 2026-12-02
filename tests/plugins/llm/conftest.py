@@ -3,9 +3,77 @@
 每个测试结束后清空群组配置表，避免会话 ID 在测试间互相污染。
 """
 
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
+
+import httpx
+import httpx2
 import pytest
 from nonebug import App
+from respx.mocks import HTTPCoreMocker
+from respx.models import AllMockedAssertionError, PassThrough
 from sqlalchemy import delete
+
+
+@contextmanager
+def _map_transport_errors() -> Iterator[None]:
+    try:
+        yield
+    except httpx.TransportError as error:
+        error_type = getattr(httpx2, type(error).__name__, httpx2.TransportError)
+        raise error_type(str(error)) from error
+
+
+class _RespxResponseStream(httpx2.AsyncByteStream):
+    def __init__(self, stream: httpx.AsyncByteStream | httpx.SyncByteStream):
+        self._stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        with _map_transport_errors():
+            if isinstance(self._stream, httpx.AsyncByteStream):
+                async for chunk in self._stream:
+                    yield chunk
+            else:
+                for chunk in self._stream:
+                    yield chunk
+
+    async def aclose(self) -> None:
+        with _map_transport_errors():
+            if isinstance(self._stream, httpx.AsyncByteStream):
+                await self._stream.aclose()
+            else:
+                self._stream.close()
+
+
+@pytest.fixture(autouse=True)
+def bridge_httpx2_respx(monkeypatch: pytest.MonkeyPatch):
+    """让新版模型客户端使用 respx 模拟路由，同时保留 HTTPX 原有的拦截。"""
+
+    async def handle_async_request(_transport: httpx2.AsyncHTTPTransport, request: httpx2.Request) -> httpx2.Response:
+        mock_request = httpx.Request(
+            request.method,
+            str(request.url),
+            headers=request.headers.raw,
+            content=await request.aread(),
+            extensions=request.extensions,
+        )
+        # respx 的装饰器和 fixture 都在发送请求时使用当前注册的路由。
+        try:
+            with _map_transport_errors():
+                response = await HTTPCoreMocker.async_handler(mock_request)
+        except (AllMockedAssertionError, PassThrough) as error:
+            pytest.fail(str(error))
+        if response is None:
+            pytest.fail(f"RESPX: {mock_request!r} not mocked!")
+
+        return httpx2.Response(
+            response.status_code,
+            headers=response.headers.raw,
+            stream=_RespxResponseStream(response.stream),
+            extensions=response.extensions,
+        )
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", handle_async_request)
 
 
 @pytest.fixture

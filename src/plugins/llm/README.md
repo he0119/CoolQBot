@@ -10,8 +10,10 @@
 | `openai_responses`        | `{base_url}/responses`        | `Authorization: Bearer` | OpenAI Responses API                  |
 | `anthropic_messages`      | `{base_url}/v1/messages`      | `x-api-key`             | Anthropic Claude                      |
 
-三种格式在请求结构上差异较大（system 提示词的位置、工具定义的嵌套层级、图片编码方式、
-用量字段名各不相同），插件内部统一归一化，命令与配置的使用方式完全一致。
+聊天和「这是什么」使用 Pydantic AI Agent 请求模型、执行工具，并在会话中保留原生消息。
+机器人负责群组权限、按提问回滚、发送图片和在请求达到上限时生成收尾答案。[Pydantic AI Agent 文档](https://pydantic.dev/docs/ai/core-concepts/agent/)
+
+普通静图可用框架的图像模型生成。GIF 动图和参考图上传使用 OpenAI 客户端，Responses 模型则可调用自己的绘图工具。
 
 当前版本仍兼容旧名称 `chat`、`responses` 和 `anthropic`，加载配置时会输出弃用警告；
 这些旧名称将在下个版本移除，请尽快改用表中的完整协议名。

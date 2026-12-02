@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from pydantic_ai.messages import ModelResponse
+
     from .providers.base import ProviderError
 
 Role = Literal["system", "user", "assistant", "tool"]
@@ -95,7 +97,9 @@ class Message:
     tool_call_id: str = ""
     """所回复的工具调用 ID，仅 tool 消息有效"""
     provider_data: dict[str, Any] = field(default_factory=dict)
-    """供应商协议的原始数据，仅用于后续请求无损回放"""
+    """绘图接口用于续画的原始记录。"""
+    model_response: ModelResponse | None = field(default=None, repr=False, compare=False)
+    """框架的原生回复，用于后续请求无损回放。"""
 
     @classmethod
     def user(cls, content: str, images: list[ImageContent] | None = None) -> Message:
@@ -109,6 +113,8 @@ class Message:
         reasoning: str = "",
         tool_calls: list[ToolCall] | None = None,
         provider_data: dict[str, Any] | None = None,
+        *,
+        model_response: ModelResponse | None = None,
     ) -> Message:
         """构造助手消息"""
         return cls(
@@ -117,6 +123,7 @@ class Message:
             reasoning=reasoning,
             tool_calls=tool_calls or [],
             provider_data=provider_data or {},
+            model_response=model_response,
         )
 
     @classmethod

@@ -1,222 +1,160 @@
-"""OpenAI Chat Completions 格式
-
-请求：`POST {base_url}/chat/completions`
-消息：`messages` 数组，system 也是一条消息
-工具：`tools[].function.{name,description,parameters}`（嵌套）
-图片：`content[].image_url.url`，值为 data URI
-用量：`prompt_tokens` / `completion_tokens`
-"""
+"""通过 Pydantic AI 调用 OpenAI Chat Completions 兼容服务。"""
 
 from __future__ import annotations
 
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
-from ..schemas import Completion, ForceTool, Message, ToolCall, Usage
-from .base import Provider, iter_sse
+from openai import omit
+from openai.types.chat import ChatCompletion, ChatCompletionMessage
+from openai.types.completion_usage import CompletionUsage
+from pydantic_ai.exceptions import ModelEmptyResponseError
+from pydantic_ai.messages import ModelResponse
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.models.openai._model_response_streaming import ModelResponseStreamedResponse
+from pydantic_ai.profiles.openai import OpenAIModelProfile
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+from ..schemas import ForceTool
+from .base import Provider, wrap_event_stream
 
 if TYPE_CHECKING:
-    import httpx
+    from collections.abc import AsyncGenerator
 
-    from ..schemas import ToolChoice, ToolParam
+    import httpx2
+    from pydantic_ai import RunContext
+    from pydantic_ai.messages import ModelMessage, ToolCallPart
+    from pydantic_ai.models import ModelRequestParameters, StreamedResponse
+    from pydantic_ai.settings import ModelSettings
+    from pydantic_ai.usage import RequestUsage
+
+    from ..schemas import ToolChoice, ToolParam, Usage
+
+
+_CHAT_PROFILE = OpenAIModelProfile(
+    supports_image_input=True,
+    openai_system_prompt_role="system",
+    openai_chat_supports_max_completion_tokens=False,
+    # 框架识别 reasoning_content 和 reasoning，回放时统一使用旧接口的字段。
+    openai_chat_thinking_field="reasoning_content",
+    openai_chat_send_back_thinking_parts="field",
+    # 兼容网关可以多次返回截至当时的总用量，保留最后一次报告。
+    openai_chat_streaming_repeats_usage_totals=True,
+)
+
+
+class _CompatibleChatModel(OpenAIChatModel):
+    """兼容省略响应元数据的网关。"""
+
+    def _process_response(
+        self,
+        response: ChatCompletion | str,
+        *,
+        include_raw_annotations: bool = False,
+        include_unmapped_response_data: bool = False,
+    ) -> ModelResponse:
+        if isinstance(response, ChatCompletion):
+            if not response.choices:
+                return ModelResponse(parts=[], model_name=response.model)
+
+            # OpenAI 客户端把省略的字段留空，框架随后按标准接口校验。
+            if "id" not in response.model_fields_set:
+                response.id = ""
+            if "model" not in response.model_fields_set:
+                response.model = ""
+            if "object" not in response.model_fields_set:
+                response.object = "chat.completion"
+            for index, choice in enumerate(response.choices):
+                if "index" not in choice.model_fields_set:
+                    choice.index = index
+                if choice.message is None:
+                    choice.message = ChatCompletionMessage(role="assistant")
+                elif "role" not in choice.message.model_fields_set:
+                    choice.message.role = "assistant"
+            if isinstance(usage := response.usage, CompletionUsage):
+                if "prompt_tokens" not in usage.model_fields_set:
+                    usage.prompt_tokens = 0
+                if "completion_tokens" not in usage.model_fields_set:
+                    usage.completion_tokens = 0
+                if "total_tokens" not in usage.model_fields_set:
+                    usage.total_tokens = sum(
+                        count for count in (usage.prompt_tokens, usage.completion_tokens) if isinstance(count, int)
+                    )
+
+        return super()._process_response(
+            response,
+            include_raw_annotations=include_raw_annotations,
+            include_unmapped_response_data=include_unmapped_response_data,
+        )
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        async with AsyncExitStack() as stack:
+            try:
+                stream = await stack.enter_async_context(
+                    super().request_stream(messages, model_settings, model_request_parameters, run_context)
+                )
+            except ModelEmptyResponseError:
+                stream = ModelResponseStreamedResponse(
+                    model_request_parameters=model_request_parameters,
+                    _model_response=ModelResponse(parts=[], model_name=""),
+                )
+            yield stream
 
 
 class ChatProvider(Provider):
-    """OpenAI Chat Completions 客户端"""
+    """OpenAI Chat Completions 客户端。"""
 
-    @property
-    def endpoint(self) -> str:
-        return f"{self.config.base_url.rstrip('/')}/chat/completions"
+    def create_model(self, client: httpx2.AsyncClient) -> OpenAIChatModel:
+        provider = OpenAICompatibleProvider(
+            "openai-compatible",
+            base_url=self.config.base_url,
+            api_key=self.config.api_key,
+            http_client=client,
+            # 网关可以自由命名模型，所有模型统一使用旧接口的消息与参数格式。
+            profile=lambda _: _CHAT_PROFILE,
+        )
+        return _CompatibleChatModel(self.config.model, provider=provider)
 
-    def build_headers(self) -> dict[str, str]:
-        return {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": f"Bearer {self.config.api_key}",
-        }
+    async def inspect_response(self, response: httpx2.Response) -> None:
+        await super().inspect_response(response)
+        if self.config.stream:
+            wrap_event_stream(response, _normalize_chunk)
 
-    def build_payload(
-        self,
-        messages: list[Message],
-        tools: list[ToolParam] | None = None,
-        stream: bool = False,
-        tool_choice: ToolChoice = "auto",
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "model": self.config.model,
-            "messages": [self._dump_message(m) for m in messages],
-            "stream": stream,
-        }
-        if self.config.max_tokens:
-            payload["max_tokens"] = self.config.max_tokens
-        if self.config.temperature is not None:
-            payload["temperature"] = self.config.temperature
-        if stream:
-            # 要求在最后一个数据块中带上用量统计
-            payload["stream_options"] = {"include_usage": True}
+    def settings(self, tools: list[ToolParam] | None, tool_choice: ToolChoice) -> ModelSettings:
+        settings = super().settings(tools, tool_choice)
         if tools:
-            payload["tools"] = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
-                    },
-                }
-                for tool in tools
-            ]
-        payload.update(self.config.extra_body)
-        if tools and tool_choice == "none":
-            # 收尾请求必须覆盖模型级 extra_body，避免 required/auto 重新开启工具。
-            payload["tool_choice"] = "none"
-        elif tools and isinstance(tool_choice, ForceTool):
-            payload["tool_choice"] = {"type": "function", "function": {"name": tool_choice.name}}
-        return payload
+            extra_body = self.config.extra_body.copy()
+            # OpenAI 客户端最后合并 extra_body，因此本次明确指定的工具选择写在这里。
+            if isinstance(tool_choice, ForceTool):
+                extra_body["tool_choice"] = {"type": "function", "function": {"name": tool_choice.name}}
+            elif tool_choice == "none":
+                extra_body["tool_choice"] = "none"
+            else:
+                extra_body.setdefault("tool_choice", omit)
+            settings["extra_body"] = extra_body
+        return settings
 
-    def _dump_message(self, message: Message) -> dict[str, Any]:
-        if message.role == "tool":
-            return {
-                "role": "tool",
-                "tool_call_id": message.tool_call_id,
-                "content": message.content,
-            }
+    def response_usage(self, usage: RequestUsage) -> Usage:
+        result = super().response_usage(usage)
+        result.cache_read_tokens = result.cache_read_tokens or usage.details.get("prompt_cache_hit_tokens", 0)
+        return result
 
-        data: dict[str, Any] = {"role": message.role}
-
-        if message.images:
-            content: list[dict[str, Any]] = []
-            if message.content:
-                content.append({"type": "text", "text": message.content})
-            content.extend({"type": "image_url", "image_url": {"url": i.to_data_uri()}} for i in message.images)
-            data["content"] = content
-        else:
-            data["content"] = message.content
-
-        if message.tool_calls:
-            data["tool_calls"] = [
-                {
-                    "id": call.id,
-                    "type": "function",
-                    "function": {"name": call.name, "arguments": call.arguments_json()},
-                }
-                for call in message.tool_calls
-            ]
-        if message.role == "assistant" and message.reasoning:
-            data["reasoning_content"] = message.reasoning
-        return data
-
-    def parse_response(self, data: dict[str, Any]) -> Completion:
-        choices = data.get("choices") or []
-        if not choices:
-            return Completion(message=Message.assistant(), model=data.get("model", ""))
-
-        choice = choices[0]
-        raw = choice.get("message") or {}
-        return Completion(
-            message=Message.assistant(
-                content=raw.get("content") or "",
-                reasoning=raw.get("reasoning_content") or raw.get("reasoning") or "",
-                tool_calls=self._parse_tool_calls(raw.get("tool_calls")),
-            ),
-            usage=self._parse_usage(data.get("usage")),
-            model=data.get("model", ""),
-            finish_reason=choice.get("finish_reason") or "",
-        )
-
-    async def parse_stream(self, response: httpx.Response) -> Completion:
-        content: list[str] = []
-        reasoning: list[str] = []
-        # 工具调用参数按 index 分片到达，需要按 index 累积拼接
-        tool_chunks: dict[int, dict[str, str]] = {}
-        usage = Usage()
-        model = ""
-        finish_reason = ""
-
-        async for _, data in iter_sse(response):
-            self.raise_for_error(data)
-            model = data.get("model") or model
-            if raw_usage := data.get("usage"):
-                usage = self._parse_usage(raw_usage)
-
-            for choice in data.get("choices") or []:
-                finish_reason = choice.get("finish_reason") or finish_reason
-                delta = choice.get("delta") or {}
-                if text := delta.get("content"):
-                    content.append(text)
-                if think := delta.get("reasoning_content") or delta.get("reasoning"):
-                    reasoning.append(think)
-
-                for call in delta.get("tool_calls") or []:
-                    index = call.get("index", 0)
-                    chunk = tool_chunks.setdefault(index, {"id": "", "name": "", "arguments": ""})
-                    if call_id := call.get("id"):
-                        chunk["id"] = call_id
-                    function = call.get("function") or {}
-                    if name := function.get("name"):
-                        chunk["name"] = name
-                    if arguments := function.get("arguments"):
-                        chunk["arguments"] += arguments
-
-        tool_calls = self._parse_tool_calls(
-            [
-                {"id": chunk["id"], "function": {"name": chunk["name"], "arguments": chunk["arguments"]}}
-                for _, chunk in sorted(tool_chunks.items())
-            ]
-        )
-        return Completion(
-            message=Message.assistant(
-                content="".join(content),
-                reasoning="".join(reasoning),
-                tool_calls=tool_calls,
-            ),
-            usage=usage,
-            model=model,
-            finish_reason=finish_reason,
-        )
-
-    def _parse_tool_calls(self, raw: list[dict[str, Any]] | None) -> list[ToolCall]:
-        if not raw:
-            return []
-
-        calls: list[ToolCall] = []
-        for item in raw:
-            function = item.get("function") or {}
-            name = function.get("name")
-            if not name:
-                continue
-            calls.append(
-                ToolCall(
-                    id=item.get("id") or "",
-                    name=name,
-                    arguments=_loads_arguments(function.get("arguments")),
-                )
-            )
-        return calls
-
-    def _parse_usage(self, raw: dict[str, Any] | None) -> Usage:
-        if not raw:
-            return Usage()
-
-        completion_details = raw.get("completion_tokens_details") or {}
-        prompt_details = raw.get("prompt_tokens_details") or {}
-        return Usage(
-            input_tokens=raw.get("prompt_tokens") or 0,
-            output_tokens=raw.get("completion_tokens") or 0,
-            reasoning_tokens=completion_details.get("reasoning_tokens") or 0,
-            cache_read_tokens=(prompt_details.get("cached_tokens") or raw.get("prompt_cache_hit_tokens") or 0),
-        )
+    def tool_arguments(self, part: ToolCallPart) -> dict[str, Any]:
+        try:
+            return part.args_as_dict(raise_if_invalid=True)
+        except (ValueError, AssertionError, TypeError):
+            # 保留原接口的行为，模型给出无效参数时交给工具按空参数处理。
+            part.args = {}
+            return {}
 
 
-def _loads_arguments(raw: Any) -> dict[str, Any]:
-    """解析工具参数，模型偶尔会生成非法 JSON，此时退化为空参数"""
-    import json
-
-    if isinstance(raw, dict):
-        return raw
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+def _normalize_chunk(event: str, data: dict[str, Any]) -> None:
+    # 部分网关的最后一块只含用量。
+    data.setdefault("choices", [])
