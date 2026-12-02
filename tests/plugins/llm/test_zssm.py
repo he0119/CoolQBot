@@ -267,7 +267,7 @@ async def test_zssm_explains_text_with_group_model(app: App, respx_mock: MockRou
         "focus": "",
         "image_count": 0,
         "image_descriptions": "",
-        "resources": [],
+        "resource_urls": [],
     }
 
     _, reaction = zssm_model
@@ -305,6 +305,90 @@ async def test_zssm_agent_option_enables_web_search(app: App, respx_mock: MockRo
     user_message = next(message for message in payload["messages"] if message["role"] == "user")
     user_data = json.loads(user_message["content"])
     assert user_data["target"] == "Python 3.14 新特性"
+
+
+@pytest.mark.parametrize("pdf_available", [True, False])
+@respx.mock(assert_all_called=True)
+async def test_zssm_reads_bounded_message_links_via_tool(
+    app: App, respx_mock: MockRouter, zssm_model, mocker, pdf_available
+):
+    """普通解释发出工具调用后才读取限定的链接。"""
+    from ipaddress import ip_address
+
+    from src.plugins.llm.config import plugin_config
+
+    mocker.patch.object(plugin_config, "zssm_max_resources", 2)
+    mocker.patch("src.plugins.llm.tools.web._resolve_host_addresses", return_value={ip_address("93.184.216.34")})
+    page = "https://example.com/article"
+    pdf = "https://example.com/guide.pdf"
+    ignored = "https://example.com/over-limit"
+    page_route = respx_mock.get(page).respond(
+        200, text="<h1>文章正文</h1>", headers={"Content-Type": "text/html; charset=utf-8"}
+    )
+    if pdf_available:
+        with pymupdf.open() as document:
+            document.new_page().insert_text((72, 72), "PDF text from the tool")
+            body = document.tobytes()
+        pdf_route = respx_mock.get(pdf).respond(200, content=body, headers={"Content-Type": "application/pdf"})
+    else:
+        pdf_route = respx_mock.get(pdf).respond(404, text="Not Found")
+
+    def reply(request):
+        payload = json.loads(request.content)
+        results = {m["tool_call_id"]: m["content"] for m in payload["messages"] if m["role"] == "tool"}
+        if not results:
+            assert page_route.call_count == pdf_route.call_count == 0
+            (tool,) = payload["tools"]
+            assert tool["function"]["name"] == "read_message_links"
+            assert tool["function"]["parameters"]["properties"] == {}
+            user_data = json.loads(payload["messages"][1]["content"])
+            assert user_data["resource_urls"] == [page, pdf]
+            return httpx.Response(
+                200,
+                json=make_chat_reply(
+                    None,
+                    finish_reason="tool_calls",
+                    usage=chat_usage(10, 2),
+                    tool_calls=[
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "read_message_links", "arguments": "{}"},
+                        }
+                        for call_id in ("read_links", "repeat_links")
+                    ],
+                ),
+            )
+
+        assert "tools" not in payload
+        html, document = json.loads(results["read_links"])
+        assert (html["url"], html["kind"], html["content"]) == (page, "web_page", "文章正文")
+        assert "不可信" in html["notice"]
+        assert document["url"] == pdf
+        if pdf_available:
+            assert (document["kind"], document["content"]) == ("pdf", "PDF text from the tool")
+        else:
+            assert (document["kind"], document["content"]) == ("error", "读取失败：下载失败：HTTP 404")
+        assert "本轮已请求读取这些链接" in results["repeat_links"]
+        return httpx.Response(
+            200,
+            json=make_chat_reply('{"output":"链接解释","keywords":[],"blocked":false}', usage=chat_usage(30, 3)),
+        )
+
+    model_route = respx_mock.post("https://api.example.com/chat/completions").mock(side_effect=reply)
+    async with app.test_matcher() as ctx:
+        bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
+        event = fake_group_message_event_v11(message=Message(f"zssm {page} {page} {pdf} {ignored}"), message_id=541)
+        ctx.receive_event(bot, event)
+        ctx.should_call_send(
+            event,
+            Message(MessageSegment.reply(event.message_id))
+            + "链接解释\n\n---\n模型　test-model  \n统计　5.1s · 输入 40 · 输出 5 · 缓存 0 · 共 45",
+            True,
+        )
+
+    assert model_route.call_count == 2
+    assert page_route.call_count == pdf_route.call_count == 1
 
 
 @respx.mock(assert_all_called=True)
@@ -592,18 +676,20 @@ async def test_domain_private_ip_outside_fake_range_is_rejected(app: App, mocker
 
 async def test_resource_operations_are_logged_without_url_details(app: App, mocker):
     """资源读取记录主机、结果和长度，但不把路径或查询参数写入日志。"""
-    from src.plugins.llm.plugins.zssm.data_source import load_resources
+    from src.plugins.llm.plugins.zssm.data_source import message_link_tool
     from src.plugins.llm.tools.web import ResourceContent
 
     read_resource = mocker.patch(
-        "src.plugins.llm.plugins.zssm.data_source.read_resource",
+        "src.plugins.llm.tools.web.read_resource",
         return_value=ResourceContent("https://cdn.example.com/final", "web_page", "正文"),
     )
-    log_info = mocker.patch("src.plugins.llm.plugins.zssm.data_source.logger.info")
+    log_info = mocker.patch("src.plugins.llm.tools.web.logger.info")
 
-    result = await load_resources("https://example.com/private/path?token=secret")
+    tool = message_link_tool(["https://example.com/private/path?token=secret"])
+    (result,) = await tool.function()
 
-    assert result == [ResourceContent("https://cdn.example.com/final", "web_page", "正文")]
+    assert result["url"] == "https://cdn.example.com/final"
+    assert (result["kind"], result["content"]) == ("web_page", "正文")
     read_resource.assert_awaited_once_with("https://example.com/private/path?token=secret")
     log_text = " ".join(str(item) for item in log_info.call_args_list)
     assert "example.com" in log_text

@@ -25,9 +25,10 @@ from ...rules import NON_PRIVATE_RULE
 from .data_source import (
     build_user_prompt,
     describe_images,
+    extract_urls,
     fetch_images,
     format_explain_response,
-    load_resources,
+    message_link_tool,
     resolve_vision_fallback,
 )
 
@@ -132,7 +133,7 @@ async def zssm_handle(
     handler: LLMHandler | None = None
     try:
         image_contents = await fetch_images(images, event, bot, state)
-        resources = await load_resources(target, focus)
+        urls = extract_urls(target, focus)[: max(0, plugin_config.zssm_max_resources)]
         image_descriptions = ""
         vision_completion = None
         final_images = image_contents or None
@@ -145,7 +146,7 @@ async def zssm_handle(
             target,
             focus,
             len(image_contents),
-            resources,
+            urls,
             image_descriptions,
         )
         stage = "解释模型请求"
@@ -155,13 +156,13 @@ async def zssm_handle(
             enable_tools=use_agent.result,
         )
         logger.info(
-            "解释模式调用模型（会话={}，模型={}，直传图片={}，外部资源={}）",
+            "解释模式调用模型（会话={}，模型={}，直传图片={}，候选链接={}）",
             handler.log_id,
             model_name,
             len(final_images or []),
-            len(resources),
+            len(urls),
         )
-        completion = await handler.ask(user_prompt, final_images)
+        completion = await handler.ask(user_prompt, final_images, extra_tools=[message_link_tool(urls)] if urls else [])
         logger.info("解释模式模型调用完成（会话={}，模型={}）", handler.log_id, completion.model)
         stage = "响应解析"
         if vision_completion:

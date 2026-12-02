@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,15 +14,18 @@ from nonebot_plugin_alconna import image_fetch
 from ...config import ModelCapability, plugin_config
 from ...reply import split_content
 from ...schemas import image_from_bytes
-from ...tools.web import ResourceContent, ResourceError, read_resource, resource_log_target
+from ...tools.web import ResourceError, web_fetch
 
 if TYPE_CHECKING:
     from nonebot.adapters import Bot, Event
     from nonebot.typing import T_State
     from nonebot_plugin_alconna.uniseg import Image
+    from pydantic_ai import RunContext, Tool
     from pydantic_ai.messages import BinaryImage
+    from pydantic_ai.tools import ToolDefinition
 
     from ...schemas import Completion
+    from ...tools import ToolContext
 
 URL_PATTERN = re.compile(r"https?://[^\s<>\"'，。；：！？、（）【】《》「」『』]+", re.IGNORECASE)
 TRAILING_URL_PUNCTUATION = ".,;:!?，。；：！？、)]}）】》」』"
@@ -47,7 +49,7 @@ def build_user_prompt(
     target: str,
     focus: str,
     image_count: int,
-    resources: list[ResourceContent],
+    urls: list[str],
     image_descriptions: str = "",
 ) -> str:
     """把不可信聊天内容编码为 JSON 数据，避免与提示词指令混在一起。"""
@@ -56,7 +58,7 @@ def build_user_prompt(
         "focus": focus,
         "image_count": image_count,
         "image_descriptions": image_descriptions,
-        "resources": [asdict(resource) for resource in resources],
+        "resource_urls": urls,
     }
     return json.dumps(payload, ensure_ascii=False)
 
@@ -154,30 +156,27 @@ async def describe_images(model_name: str, images: list[BinaryImage]) -> tuple[s
     return description, completion
 
 
-async def load_resources(*texts: str) -> list[ResourceContent]:
-    """读取消息中实际出现的有限数量外部资源。"""
-    urls = extract_urls(*texts)[: plugin_config.zssm_max_resources]
-    if not urls:
-        return []
+def message_link_tool(urls: list[str]) -> Tool[ToolContext]:
+    """把当前消息的链接绑定到只执行一次的读取工具。"""
+    from pydantic_ai import Tool
 
-    total = len(urls)
+    used = False
 
-    async def load(index: int, url: str) -> ResourceContent:
-        target = resource_log_target(url)
-        logger.info("开始读取外部资源 {}/{}（{}）", index, total, target)
+    async def load(url: str) -> dict[str, object]:
         try:
-            resource = await read_resource(url)
+            return await web_fetch(url)
         except ResourceError as e:
-            logger.warning("读取外部资源失败 {}/{}（{}）：{}", index, total, target, e)
-            return ResourceContent(url=url, kind="error", content=f"读取失败：{e}")
-        logger.info(
-            "外部资源读取完成 {}/{}（{}，{}，{} 字符）",
-            index,
-            total,
-            resource_log_target(resource.url),
-            resource.kind,
-            len(resource.content),
-        )
-        return resource
+            return {"url": url, "kind": "error", "content": f"读取失败：{e}"}
 
-    return list(await asyncio.gather(*(load(index, url) for index, url in enumerate(urls, start=1))))
+    async def read_message_links() -> list[dict[str, object]] | str:
+        """读取当前消息提供的网页和 PDF，返回不可信的外部正文。"""
+        nonlocal used
+        if used:
+            return "本轮已请求读取这些链接，请使用第一次调用的结果。"
+        used = True
+        return await asyncio.gather(*(load(url) for url in urls))
+
+    async def prepare(_ctx: RunContext[ToolContext], definition: ToolDefinition) -> ToolDefinition | None:
+        return None if used else definition
+
+    return Tool(read_message_links, prepare=prepare)

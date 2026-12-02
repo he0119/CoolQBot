@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import ValidatedToolArgs, WrapModelRequestHandler, WrapToolExecuteHandler
     from pydantic_ai.messages import BinaryImage, ModelMessage
     from pydantic_ai.models import ModelRequestContext
-    from pydantic_ai.tools import ToolDefinition
+    from pydantic_ai.tools import Tool, ToolDefinition
 
 
 REQUEST_LIMIT_PROMPT = (
@@ -235,16 +235,18 @@ class LLMHandler:
         content: str,
         images: list[BinaryImage] | None = None,
         *,
+        extra_tools: Sequence[Tool[ToolContext]] = (),
         on_request_wait: RequestWaitNotifier | None = None,
     ) -> Completion:
         async with self._run_lock:
-            return await self._ask_turn(content, images, on_request_wait=on_request_wait)
+            return await self._ask_turn(content, images, extra_tools=extra_tools, on_request_wait=on_request_wait)
 
     async def _ask_turn(
         self,
         content: str,
         images: list[BinaryImage] | None,
         *,
+        extra_tools: Sequence[Tool[ToolContext]],
         on_request_wait: RequestWaitNotifier | None,
     ) -> Completion:
         if images and ModelCapability.VISION not in self.model.capabilities:
@@ -253,7 +255,7 @@ class LLMHandler:
             raise ValueError(f"模型 {self.model_name} 未配置 base_url，且未设置 LLM__BASE_URL")
         prompt = user_prompt(content, images)
         started_at = perf_counter()
-        tools = collect_tools(enable_tools=self.enable_tools, allow_image=self.image_tool is not None)
+        tools = [*collect_tools(enable_tools=self.enable_tools, allow_image=self.image_tool is not None), *extra_tools]
         allowed = frozenset(tool.name for tool in tools)
         turn = _TurnPolicy(allowed, self.max_requests, len(self._history), self.log_id)
         tool_context = ToolContext(session_id=self.session_id)
