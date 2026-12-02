@@ -19,7 +19,8 @@ from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from ..schemas import ImageContent, Usage
-from .base import USER_AGENT, ImageResponseError, ProviderError, _decode_json_response, raise_for_error
+from ._common import USER_AGENT, ImageResponseError, ProviderError
+from .base import _decode_json_response, raise_for_error
 from .image_options import (
     ANIMATION_FIELDS,
     FRAME_COUNT_ERROR,

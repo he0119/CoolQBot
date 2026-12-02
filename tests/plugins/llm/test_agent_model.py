@@ -5,6 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import subprocess
+import sys
+from pathlib import Path
+from textwrap import dedent
 from typing import TYPE_CHECKING
 
 import httpx
@@ -38,6 +42,37 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
     from pytest_mock import MockerFixture
     from respx import MockRouter
+
+
+def test_plugin_startup_defers_model_packages():
+    """命令注册不导入模型包，首次选模型只加载对应的实现。"""
+    script = dedent(
+        """
+        import sys
+
+        import nonebot
+        from nonebot.adapters.onebot.v11 import Adapter
+
+        nonebot.init(driver="~fastapi")
+        nonebot.get_driver().register_adapter(Adapter)
+        assert nonebot.load_plugin("src.plugins.llm")
+        assert {"pydantic_ai", "openai", "anthropic"}.isdisjoint(sys.modules)
+
+        from src.plugins.llm.providers import get_provider
+
+        assert get_provider("openai_chat_completions").__name__ == "ChatProvider"
+        assert "src.plugins.llm.providers.anthropic" not in sys.modules
+        assert "src.plugins.llm.providers.images" not in sys.modules
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 _PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 16

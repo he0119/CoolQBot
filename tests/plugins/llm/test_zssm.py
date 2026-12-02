@@ -432,7 +432,7 @@ async def test_zssm_logs_unexpected_failure_as_error(app: App, zssm_model, mocke
     error = RuntimeError("unexpected")
     handler = mocker.Mock(log_id="abcd1234")
     handler.ask = mocker.AsyncMock(side_effect=error)
-    mocker.patch("src.plugins.llm.plugins.zssm.LLMHandler", return_value=handler)
+    mocker.patch("src.plugins.llm.handler.LLMHandler", return_value=handler)
     zssm_logger = mocker.patch("src.plugins.llm.plugins.zssm.logger")
 
     async with app.test_matcher() as ctx:

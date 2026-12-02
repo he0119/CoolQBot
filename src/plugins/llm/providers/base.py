@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import json
-import tomllib
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
-from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
@@ -30,6 +28,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.tools import ToolDefinition
 
 from ..schemas import Completion, Message, ToolCall, ToolParam, Usage
+from ._common import USER_AGENT, ProviderError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
@@ -44,32 +43,8 @@ if TYPE_CHECKING:
     from ..schemas import ToolChoice
 
 
-def _get_bot_version() -> str:
-    pyproject = Path(__file__).resolve().parents[4] / "pyproject.toml"
-    try:
-        with pyproject.open("rb") as file:
-            return str(tomllib.load(file)["project"]["version"])
-    except (KeyError, OSError, tomllib.TOMLDecodeError):
-        return "unknown"
-
-
-USER_AGENT = f"CoolQBot/{_get_bot_version()}"
-
-
-class ProviderError(Exception):
-    """调用大模型失败。"""
-
-
 class _UnreadableResponse(ProviderError):
     """只含 HTTP 和解析错误的元数据，可以安全写入日志。"""
-
-
-class ImageResponseError(ProviderError):
-    """上游已经处理请求，但没有能交付的图片。"""
-
-    def __init__(self, message: str, usage: Usage | None) -> None:
-        super().__init__(message)
-        self.usage = usage
 
 
 def _decode_json_response(response: httpx.Response | httpx2.Response) -> dict[str, Any]:

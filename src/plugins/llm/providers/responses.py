@@ -19,7 +19,8 @@ from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from ..schemas import Completion, ForceTool, ImageContent, Message, Usage
-from .base import ImageResponseError, Provider, ProviderError, _initial_system_parts, model_messages, wrap_event_stream
+from ._common import ImageResponseError, ProviderError
+from .base import Provider, _initial_system_parts, model_messages, wrap_event_stream
 from .image_options import (
     ANIMATION_FIELDS,
     GeneratedImages,

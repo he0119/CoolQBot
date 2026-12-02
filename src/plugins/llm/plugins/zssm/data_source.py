@@ -13,7 +13,6 @@ from nonebot.log import logger
 from nonebot_plugin_alconna import image_fetch
 
 from ...config import ModelCapability, plugin_config
-from ...handler import LLMHandler
 from ...reply import split_content
 from ...schemas import Completion, ImageContent
 from ...tools.web import ResourceContent, ResourceError, read_resource, resource_log_target
@@ -137,6 +136,8 @@ async def describe_images(model_name: str, images: list[ImageContent]) -> tuple[
     if ModelCapability.VISION not in plugin_config.get_model(model_name).capabilities:
         raise ValueError(f"视觉模型 {model_name} 未声明 vision 能力")
     logger.info("调用视觉模型 {} 描述 {} 张图片", model_name, len(images))
+    from ...handler import LLMHandler
+
     handler = LLMHandler(
         model_name,
         system_prompt=VISION_PROMPT,

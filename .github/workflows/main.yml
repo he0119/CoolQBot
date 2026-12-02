@@ -121,16 +121,27 @@ jobs:
 
       - name: Test Image
         if: github.event_name == 'pull_request'
+        timeout-minutes: 10
         run: |
           NET=ci-net
           BROWSER=pw-ci-browser
           APP=test-docker-container
+          IMAGE=he0119/coolqbot:test
 
           cleanup() {
+              local container state
+              if (( $1 != 0 )); then
+                  for container in "$APP" "$BROWSER"; do
+                      if state=$(docker container inspect --format '{{json .State}}' "$container" 2>/dev/null); then
+                          echo "容器 $container 的状态: $state"
+                          docker logs --tail 100 "$container" || true
+                      fi
+                  done
+              fi
               docker rm -f "$APP" "$BROWSER" > /dev/null 2>&1 || true
               docker network rm "$NET" > /dev/null 2>&1 || true
           }
-          trap cleanup EXIT
+          trap 'cleanup "$?"' EXIT
 
           # 浏览器容器和机器人容器放在同一个网络里，地址用服务名 playwright。
           # 注意：GitHub Actions 的 service 容器没法覆盖启动命令，所以这里用
@@ -142,63 +153,67 @@ jobs:
             mcr.microsoft.com/playwright:v1.64.1-noble \
             /bin/sh -c "npx -y playwright@1.64.1 run-server --port 53333 --host 0.0.0.0" > /dev/null
 
-          # 等浏览器就绪
-          for i in $(seq 1 30); do
-              if curl -fsS --max-time 2 http://localhost:53333/ > /dev/null 2>&1 \
-                 || docker exec "$BROWSER" curl -fsS --max-time 2 http://localhost:53333/ > /dev/null 2>&1; then
-                  echo "✅ 浏览器就绪"
-                  break
-              fi
-              echo "⏳ 等待浏览器启动... (${i}/30)"
-              sleep 2
-          done
+          # 从同一 Docker 网络中的另一个容器检查服务名和端口。
+          echo "正在检查 Docker 网络 $NET 中的浏览器地址..."
+          if ! docker run --rm --network "$NET" --entrypoint curl "$IMAGE" \
+              -fsS --noproxy '*' --max-time 2 \
+              --retry 30 --retry-all-errors --retry-delay 2 --retry-max-time 60 \
+              http://playwright:53333/ > /dev/null; then
+              echo "❌ Docker 网络 $NET 中的浏览器未就绪（playwright:53333）" >&2
+              exit 1
+          fi
+          echo "✅ 浏览器就绪"
 
           # 镜像内的 .env 用的是 docker-compose 的服务名（coolqbot），这里要换掉。
           # 用 htmlrender 0.7 的扁平配置（RENDER_BACKEND / RENDER_PLAYWRIGHT）；
           # 0.8 的 render.* 命名空间要到 bison 适配之后才能切。
+          # 镜像启动检查跳过 Bison 插件访问 B 站初始化 Cookie 的步骤。
           echo "正在启动机器人容器..."
           docker run -d --name "$APP" --network "$NET" \
+            --env BISON_USE_BROWSER=false \
             --env RENDER_BACKEND=playwright \
             --env RENDER_PLAYWRIGHT='{"connect_ws":{"endpoint":"ws://playwright:53333/"},"resource_resolve_mode":"auto","remote_local_resource_policy":"filehost"}' \
-            he0119/coolqbot:test > /dev/null
+            "$IMAGE" > /dev/null
 
-          TIMEOUT=60
-          ELAPSED=0
+          # Dockerfile 留出 180 秒启动时间，随后允许 5 次检查（间隔 5 秒，每次最多 4 秒）。
+          # 再留 5 秒供工作流读取最后一次检查结果。
+          APP_TIMEOUT=230
           INTERVAL=5
+          DEADLINE=$((SECONDS + APP_TIMEOUT))
 
-          while [ $ELAPSED -lt $TIMEOUT ]; do
-              CONTAINER_STATE=$(docker ps -f name="$APP" -a --format '{{.State}}')
-              HEALTH_STATUS=$(docker inspect --format='{{.State.Health.Status}}' "$APP" 2>/dev/null || echo "unknown")
-              echo "状态: $CONTAINER_STATE, 健康状态: $HEALTH_STATUS"
-
-              if [[ $CONTAINER_STATE = "running" && $HEALTH_STATUS = "healthy" ]]; then
-                  echo "✅ 容器健康检查通过"
-                  # /health 只是固定回一句 ok，根本不碰浏览器，所以这里真渲染一次。
-                  # 这样 Python 包和浏览器镜像版本对不上时，CI 会直接失败。
-                  echo "正在验证 Markdown 渲染链路..."
-                  if docker exec "$APP" uv run /app/scripts/render_smoke_test.py; then
-                      echo "✅ Markdown 渲染验证通过"
-                      exit 0
-                  fi
-                  echo "❌ Markdown 渲染验证失败（可能是 playwright 与浏览器镜像版本不一致）"
-                  docker logs "$APP"
+          while true; do
+              if ! STATE=$(docker container inspect --format \
+                  '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$APP"); then
+                  echo "❌ 无法读取机器人容器状态" >&2
                   exit 1
               fi
+              echo "机器人容器状态: $STATE"
+              case "$STATE" in
+                  "running healthy") break ;;
+                  "running starting") ;;
+                  *)
+                      echo "❌ 机器人容器启动失败（$STATE）" >&2
+                      exit 1
+                      ;;
+              esac
 
-              if [[ $CONTAINER_STATE != "running" ]]; then
-                  echo "❌ 容器异常停止"
-                  docker logs "$APP"
+              # 先读取状态，再判断超时，确保到截止时间也会检查一次。
+              remaining=$((DEADLINE - SECONDS))
+              if (( remaining <= 0 )); then
+                  echo "❌ 机器人容器健康检查超时（${APP_TIMEOUT} 秒）" >&2
                   exit 1
               fi
-
-              echo "⏳ 等待健康检查... (${ELAPSED}/${TIMEOUT}s)"
-              sleep $INTERVAL
-              ELAPSED=$((ELAPSED + INTERVAL))
+              sleep "$((remaining < INTERVAL ? remaining : INTERVAL))"
           done
 
-          echo "❌ 健康检查超时"
-          docker logs "$APP"
-          exit 1
+          echo "✅ 容器健康检查通过"
+          # /health 只检查机器人是否能响应，渲染一次才能确认机器人能使用浏览器。
+          echo "正在验证 Markdown 渲染..."
+          if ! docker exec "$APP" uv run /app/scripts/render_smoke_test.py; then
+              echo "❌ Markdown 渲染验证失败" >&2
+              exit 1
+          fi
+          echo "✅ Markdown 渲染验证通过"
 
   deploy_dev:
     name: Deploy Dev

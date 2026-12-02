@@ -19,7 +19,6 @@ from ...data_source import (
     get_zssm_model_name,
     get_zssm_vision_model_name,
 )
-from ...handler import LLMHandler
 from ...providers import ProviderError
 from ...reply import ReplySender, send_reaction, split_content
 from ...rules import NON_PRIVATE_RULE
@@ -128,6 +127,8 @@ async def zssm_handle(
     )
     await send_reaction("thinking", message_id=msg_id)
     stage = "输入准备"
+    from ...handler import LLMHandler
+
     handler: LLMHandler | None = None
     try:
         image_contents = await fetch_images(images, event, bot, state)

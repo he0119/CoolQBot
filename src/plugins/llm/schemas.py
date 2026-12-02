@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from pydantic_ai.messages import ModelResponse
 
-    from .providers.base import ProviderError
+    from .providers import ProviderError
 
 Role = Literal["system", "user", "assistant", "tool"]
 

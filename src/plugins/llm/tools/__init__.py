@@ -19,27 +19,23 @@ async def get_weather(city: str) -> str:
 ```
 """
 
-from __future__ import annotations
-
 import inspect
 import json
 import re
+from collections.abc import Callable, Collection
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from functools import wraps
+from functools import cached_property, wraps
 from time import perf_counter
 from typing import TYPE_CHECKING, Annotated, Any, get_type_hints
 
 from nonebot.log import logger
 from pydantic import BeforeValidator, Field
-from pydantic_ai import FunctionToolset, RunContext, Tool, ToolReturn
 
 from ..schemas import ImageContent, ToolParam
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
-
-    from pydantic_ai.tools import ToolDefinition
+    from pydantic_ai import Tool
     from pydantic_ai.toolsets import AbstractToolset
 
     from ..schemas import ToolCall
@@ -66,8 +62,20 @@ class ToolResult:
 @dataclass(frozen=True)
 class _RegisteredTool:
     function: Callable[..., Any]
-    tool: Tool[None]
+    name: str
+    description: str
     needs_context: bool
+
+    @cached_property
+    def tool(self) -> "Tool[None]":
+        from pydantic_ai import Tool
+
+        return Tool(
+            _parameter_signature(self.function, self.needs_context),
+            name=self.name,
+            description=self.description,
+            takes_ctx=False,
+        )
 
 
 class ToolRegistry:
@@ -92,10 +100,7 @@ class ToolRegistry:
         """
 
         def decorator(func: Callable) -> Callable:
-            tool = Tool[None](
-                _parameter_signature(func, needs_context), name=name, description=description, takes_ctx=False
-            )
-            self._registry[name] = _RegisteredTool(func, tool, needs_context)
+            self._registry[name] = _RegisteredTool(func, name, description, needs_context)
             return func
 
         return decorator
@@ -120,8 +125,10 @@ class ToolRegistry:
             )
         return params
 
-    def toolset(self, names: Collection[str]) -> AbstractToolset[ToolContext]:
+    def toolset(self, names: Collection[str]) -> "AbstractToolset[ToolContext]":
         """为本轮对话提供授权的工具，由 Agent 调用并注入运行上下文。"""
+        from pydantic_ai import FunctionToolset, RunContext, Tool, ToolReturn
+        from pydantic_ai.tools import ToolDefinition
 
         def as_tool(info: _RegisteredTool) -> Tool[ToolContext]:
             definition = info.tool.tool_def
@@ -141,7 +148,7 @@ class ToolRegistry:
 
         return FunctionToolset([as_tool(info) for name, info in self._registry.items() if name in names])
 
-    async def execute(self, call: ToolCall, context: ToolContext | None = None) -> str | ToolResult:
+    async def execute(self, call: "ToolCall", context: ToolContext | None = None) -> str | ToolResult:
         """执行一次工具调用，返回交回模型的结果
 
         执行失败时返回错误描述而非抛出异常，让模型有机会自行调整。

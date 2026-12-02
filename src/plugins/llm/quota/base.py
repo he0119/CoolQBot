@@ -10,7 +10,7 @@ from urllib.parse import urljoin
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from ..providers.base import USER_AGENT
+from ..providers import USER_AGENT
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
