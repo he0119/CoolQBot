@@ -14,7 +14,7 @@ from nonebug import App
 from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11
-from tests.plugins.llm.test_providers import make_chat_reply
+from tests.plugins.llm.provider_fakes import make_chat_reply
 
 REPLY = "你好呀\n\n---\n模型　test-model  \n统计　5.1s · 输入 0 · 输出 0 · 缓存 0 · 共 0"
 

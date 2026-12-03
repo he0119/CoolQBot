@@ -8,9 +8,18 @@ from io import BytesIO
 import httpx
 import httpx2
 import pytest
+from nonebug import App
 from PIL import Image
+from respx import MockRouter
 
-from tests.plugins.llm.test_providers import make_responses_reply, responses_image, responses_stream, responses_usage
+from tests.plugins.llm.image_fakes import (
+    image_response,
+    images_usage,
+    make_image,
+    make_images_reply,
+    openai_image_error,
+)
+from tests.plugins.llm.provider_fakes import make_responses_reply, responses_image, responses_stream, responses_usage
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 16
 JPEG = b"\xff\xd8\xff" + b"1" * 16
@@ -20,23 +29,6 @@ OFFICIAL_URL = "https://api.openai.com/v1"
 GATEWAY_URL = "https://gateway.example"
 IMAGE_TOOL = {"type": "image_generation"}
 WEB_TOOL = {"type": "web_search"}
-
-
-def images_usage(input_tokens: int, output_tokens: int) -> dict:
-    return {
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "total_tokens": input_tokens + output_tokens,
-        "input_tokens_details": {"image_tokens": 0, "text_tokens": input_tokens},
-    }
-
-
-def make_images_reply(image: bytes, *, usage: dict | None = None, **fields) -> dict:
-    return {"created": 1, "data": [{"b64_json": base64.b64encode(image).decode()}], "usage": usage, **fields}
-
-
-def openai_image_error(message: str, *, kind: str = "invalid_request_error") -> dict:
-    return {"error": {"message": message, "type": kind, "param": None, "code": None}}
 
 
 def make_png(size: tuple[int, int]) -> bytes:
@@ -804,3 +796,43 @@ async def test_responses_streamed_drawing_keeps_final_image_and_usage(app, respx
     else:
         assert reported is not None
         assert reported.output_tokens == usage["output_tokens"]
+
+
+@pytest.mark.parametrize(
+    ("requested_format", "requested_size", "image", "error"),
+    [
+        ("gif", "16x12", make_image("PNG"), "要求 gif，服务返回 png"),
+        ("gif", "16x12", make_image("GIF"), "要求多帧 GIF，服务返回 1 帧"),
+        ("png", "16x12", make_image("PNG", size=(32, 12)), "要求 16x12，服务返回 32x12"),
+    ],
+)
+async def test_bad_output_does_not_retry_and_records_returned_usage(
+    app: App,
+    mocker,
+    respx_mock: MockRouter,
+    requested_format,
+    requested_size,
+    image,
+    error,
+):
+    from src.plugins.llm.config import ModelConfig
+    from src.plugins.llm.shared.drawing.providers import ImageResponseError
+    from src.plugins.llm.shared.drawing.requirements import ImageRequirements
+    from src.plugins.llm.shared.drawing.service import format_image_failure, prepare_image
+
+    model = ModelConfig(
+        name="painter",
+        provider="openai_images",
+        base_url="https://image.example.com/v1",
+        image_output_formats={"gif", "png"},
+        image_sizes={"16x12"},
+    )
+    route = respx_mock.post("https://image.example.com/v1/images/generations").mock(return_value=image_response(image))
+    log = mocker.patch("src.plugins.llm.shared.drawing.service.logger.info")
+    task = prepare_image(model, ImageRequirements.from_options(requested_format, requested_size))
+    with pytest.raises(ImageResponseError, match=error) as caught:
+        await task.run("画猫", session_affinity="session")
+    assert "生图用量：输入 7" in format_image_failure(caught.value)
+    assert route.call_count == 1
+    log.assert_called_once()
+    assert "输入 7" in log.call_args.args[1]

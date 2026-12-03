@@ -15,7 +15,7 @@ PLUGIN_ROOT = "src.plugins."
 
 
 def _run_probe(scenario: str, data_dir: Path) -> str:
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     result = subprocess.run(
         [sys.executable, "-B", str(Path(__file__).resolve()), scenario, str(data_dir)],
         cwd=root,

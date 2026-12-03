@@ -15,7 +15,7 @@ from nonebug import App
 from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11, fake_private_message_event_v11
-from tests.plugins.llm.test_providers import chat_usage, make_chat_reply
+from tests.plugins.llm.provider_fakes import chat_usage, make_chat_reply
 
 
 @pytest.fixture

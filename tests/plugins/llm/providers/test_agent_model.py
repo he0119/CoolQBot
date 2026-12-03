@@ -20,7 +20,7 @@ from pydantic_ai.messages import BinaryContent
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 
-from tests.plugins.llm.test_providers import (
+from tests.plugins.llm.provider_fakes import (
     ANTHROPIC_MESSAGES,
     OPENAI_CHAT_COMPLETIONS,
     OPENAI_RESPONSES,
@@ -91,7 +91,7 @@ def test_plugin_startup_defers_model_packages():
     )
     result = subprocess.run(
         [sys.executable, "-B", "-c", script],
-        cwd=Path(__file__).resolve().parents[3],
+        cwd=Path(__file__).resolve().parents[4],
         capture_output=True,
         text=True,
         timeout=60,

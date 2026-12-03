@@ -1,23 +1,44 @@
-"""绘图命令和图片服务的端到端回归测试。"""
+"""测试绘图命令和直接绘图的兼容入口。"""
 
 import base64
 import json
-from io import BytesIO
 
 import httpx
 import pytest
 from nonebot import get_adapter
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message
 from nonebug import App
-from PIL import Image as PILImage
 from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11
-from tests.plugins.llm.test_image_providers import images_usage, make_images_reply, openai_image_error
-from tests.plugins.llm.test_providers import chat_usage, make_chat_reply, make_responses_reply, responses_image
+from tests.plugins.llm.image_fakes import (
+    PNG,
+    image_response,
+    make_image,
+    openai_image_error,
+)
+from tests.plugins.llm.provider_fakes import make_responses_reply, responses_image
 
-PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
 SESSION = "QQClient_10000"
+
+
+async def test_draw_command_requires_image_model(app: App, mock_models):
+    """本群没有生图模型时 /draw 直接提示，不去请求对话模型。"""
+    from src.plugins.llm.plugins.draw import draw_cmd
+
+    async with app.test_matcher() as ctx:
+        adapter = get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        event = fake_group_message_event_v11(message=Message("/draw 画一只猫"), user_id=10)
+
+        ctx.receive_event(bot, event)
+        ctx.should_call_send(
+            event,
+            "本群未启用生图模型，请联系超级管理员启用并设置",
+            True,
+            at_sender=True,
+        )
+        ctx.should_finished(draw_cmd)
 
 
 @pytest.mark.parametrize("command", ["/draw", "/chat -d"])
@@ -52,17 +73,6 @@ async def test_image_only_group_can_draw(app: App, mocker, respx_mock: MockRoute
     summary = send.await_args_list[1].args[0].extract_plain_text()
     assert "painter" in summary
     assert "输入 7" in summary
-
-
-def make_image(output_format: str, *, frames: int = 1, size: tuple[int, int] = (16, 12)) -> bytes:
-    file = BytesIO()
-    images = [PILImage.new("RGB", size, (index * 16, 0, 0)) for index in range(frames)]
-    images[0].save(file, format=output_format, save_all=frames > 1, append_images=images[1:], duration=100)
-    return file.getvalue()
-
-
-def image_response(image: bytes) -> httpx.Response:
-    return httpx.Response(200, json=make_images_reply(image, usage=images_usage(7, 0)))
 
 
 async def test_draw_does_not_infer_output_from_quoted_caption(app: App, mocker, respx_mock: MockRouter):
@@ -340,46 +350,6 @@ async def test_reject_unsupported_explicit_request_before_network(
     assert not respx_mock.calls
 
 
-@pytest.mark.parametrize(
-    ("requested_format", "requested_size", "image", "error"),
-    [
-        ("gif", "16x12", make_image("PNG"), "要求 gif，服务返回 png"),
-        ("gif", "16x12", make_image("GIF"), "要求多帧 GIF，服务返回 1 帧"),
-        ("png", "16x12", make_image("PNG", size=(32, 12)), "要求 16x12，服务返回 32x12"),
-    ],
-)
-async def test_bad_output_does_not_retry_and_records_returned_usage(
-    app: App,
-    mocker,
-    respx_mock: MockRouter,
-    requested_format,
-    requested_size,
-    image,
-    error,
-):
-    from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.shared.drawing.providers import ImageResponseError
-    from src.plugins.llm.shared.drawing.requirements import ImageRequirements
-    from src.plugins.llm.shared.drawing.service import format_image_failure, prepare_image
-
-    model = ModelConfig(
-        name="painter",
-        provider="openai_images",
-        base_url="https://image.example.com/v1",
-        image_output_formats={"gif", "png"},
-        image_sizes={"16x12"},
-    )
-    route = respx_mock.post("https://image.example.com/v1/images/generations").mock(return_value=image_response(image))
-    log = mocker.patch("src.plugins.llm.shared.drawing.service.logger.info")
-    task = prepare_image(model, ImageRequirements.from_options(requested_format, requested_size))
-    with pytest.raises(ImageResponseError, match=error) as caught:
-        await task.run("画猫", session_affinity="session")
-    assert "生图用量：输入 7" in format_image_failure(caught.value)
-    assert route.call_count == 1
-    log.assert_called_once()
-    assert "输入 7" in log.call_args.args[1]
-
-
 async def test_draw_context_sends_local_image_and_allows_size_change_and_rollback(app: App, mocker, respx_mock):
     from nonebot_plugin_alconna import UniMessage
 
@@ -504,104 +474,6 @@ async def test_draw_continues_after_bad_attachment_and_failed_request(app: App, 
     assert send.await_args_list[3].args[0].extract_plain_text() == "绘图失败：本轮绘图失败"
     assert send.await_args_list[3].kwargs["reply_to"] == "43"
     assert send.await_args_list[4].args[0].get(Image)[0].raw == PNG
-
-
-async def test_chat_can_read_attachment_with_generate_only_image_model(app: App, mocker, respx_mock):
-    from nonebot.adapters.onebot.v11 import MessageSegment
-    from nonebot_plugin_alconna import UniMessage
-
-    from src.plugins.llm.config import ModelConfig, plugin_config
-    from src.plugins.llm.data_source import set_available_model_names
-
-    text = ModelConfig(name="vision-chat", base_url="https://chat.example.com/v1", capabilities={"text", "vision"})
-    image = ModelConfig(name="painter", provider="openai_images", base_url="https://gateway.example.com/v1")
-    mocker.patch.object(plugin_config, "models", [text, image])
-    await set_available_model_names(SESSION, [text.name, image.name])
-    get_images = mocker.patch("src.plugins.llm.shared.chat.content.image_fetch", return_value=PNG)
-    select_image = mocker.patch("src.plugins.llm.shared.drawing.service.get_image_model_candidates")
-    mocker.patch("src.plugins.llm.plugins.chat.send_reaction")
-    send = mocker.patch.object(UniMessage, "send", autospec=True)
-    chat = respx_mock.post("https://chat.example.com/v1/chat/completions").mock(
-        return_value=httpx.Response(200, json=make_chat_reply("这是一只猫", model="vision-chat")),
-    )
-    async with app.test_matcher() as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
-        message = Message("/chat -i 这张图是什么？") + MessageSegment.image("https://files.example.com/cat.png")
-        ctx.receive_event(bot, fake_group_message_event_v11(message=message, user_id=10))
-
-    get_images.assert_awaited_once()
-    select_image.assert_not_awaited()
-    assert chat.call_count == 1
-    assert "这是一只猫" in send.await_args.args[0].extract_plain_text()
-    content = json.loads(chat.calls.last.request.content)["messages"][-1]["content"]
-    assert any(item["type"] == "image_url" for item in content)
-
-
-async def test_chat_image_limit_and_failed_summary_preserve_image_and_history(app: App, mocker, respx_mock: MockRouter):
-    from nonebot_plugin_alconna import Image, UniMessage
-
-    from src.plugins.llm.config import ModelConfig, plugin_config
-    from src.plugins.llm.data_source import set_available_model_names
-
-    text = ModelConfig(name="chat", base_url="https://chat.example.com/v1", api_key="chat-token")
-    image = ModelConfig(
-        name="painter", provider="openai_images", base_url="https://image.example.com/v1", api_key="image-token"
-    )
-    mocker.patch.object(plugin_config, "models", [text, image])
-    await set_available_model_names(SESSION, ["chat", "painter"])
-    mocker.patch("src.plugins.llm.plugins.chat.send_reaction")
-    send = mocker.patch.object(UniMessage, "send", autospec=True)
-    tool_calls = [
-        {
-            "id": f"call_{index}",
-            "type": "function",
-            "function": {"name": "generate_image", "arguments": '{"prompt":"画猫"}'},
-        }
-        for index in range(2)
-    ]
-    chat = respx_mock.post("https://chat.example.com/v1/chat/completions").mock(
-        side_effect=[
-            httpx.Response(
-                200,
-                json=make_chat_reply(
-                    None, model="chat", finish_reason="tool_calls", usage=chat_usage(2, 3), tool_calls=tool_calls
-                ),
-            ),
-            httpx.Response(500, json=openai_image_error("summary unavailable", kind="server_error")),
-            httpx.Response(200, json=make_chat_reply("刚才生成了一张猫图。", model="chat")),
-        ]
-    )
-    painter = respx_mock.post("https://image.example.com/v1/images/generations").mock(return_value=image_response(PNG))
-
-    async with app.test_matcher() as ctx:
-        bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
-        event = fake_group_message_event_v11(message=Message("/chat -i -c --image-model painter 画猫"), user_id=10)
-        mocker.patch(
-            "nonebot_plugin_waiter.prompt",
-            side_effect=[
-                (UniMessage.text("刚才画了什么？"), "43", event, bot, {}),
-                (UniMessage.text("结束"), "44", event, bot, {}),
-            ],
-        )
-        ctx.receive_event(bot, event)
-
-    assert painter.call_count == 1
-    assert painter.calls.last.request.headers["Authorization"] == "Bearer image-token"
-    assert chat.call_count == 3
-    assert chat.calls.last.request.headers["Authorization"] == "Bearer chat-token"
-    tool_outputs = [m["content"] for m in json.loads(chat.calls[1].request.content)["messages"] if m["role"] == "tool"]
-    assert len(tool_outputs) == 2
-    assert "本轮绘图次数已用完" in tool_outputs[1]
-    assert send.await_args_list[0].args[0].get(Image)[0].raw == PNG
-    assert "生图模型：painter" in send.await_args_list[1].args[0].extract_plain_text()
-    assert "输入 7" in send.await_args_list[1].args[0].extract_plain_text()
-    summary = send.await_args_list[2].args[0].extract_plain_text()
-    assert "文字回复失败" in summary
-    assert "输入 2" in summary
-    assert "输入 9" not in summary
-    follow_up = json.loads(chat.calls[2].request.content)["messages"]
-    assert follow_up[-2]["role"] == "assistant"
-    assert "使用生图模型 painter 生成了 1 张图片" in follow_up[-2]["content"]
 
 
 @pytest.mark.parametrize("command", ["/draw --hd --format png 画猫", "/draw 给你自己画一张高清魔理沙简笔头像"])

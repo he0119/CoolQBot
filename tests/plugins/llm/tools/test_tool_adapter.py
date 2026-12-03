@@ -3,7 +3,6 @@
 from asyncio import sleep
 from typing import Annotated
 
-import pytest
 from nonebug import App
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, RunContext, Tool
@@ -236,39 +235,3 @@ async def test_agent_toolset_keeps_generated_image_in_metadata(app: App, mocker:
     assert turn.result is image_result
     select_image_task.assert_awaited_once()
     image_task.run.assert_awaited_once_with("猫", session_affinity="affinity", images=None)
-
-
-@pytest.mark.parametrize(
-    ("bad_prompt", "use_reference", "reason"),
-    [
-        ("  ", False, "请提供绘图描述"),
-        ("改图", True, "本轮没有可用于改图的参考图"),
-        ("输出 PNG 和 JPEG", False, "包含多个格式要求"),
-        ("画一张 GIF", False, "本群没有满足绘图要求的模型"),
-    ],
-)
-async def test_image_tool_can_retry_after_preflight_failure(app, mocker, bad_prompt, use_reference, reason):
-    from src.plugins.llm.providers.support import ProviderError
-    from src.plugins.llm.schemas import ImageResult, image_from_bytes
-    from src.plugins.llm.shared.drawing.tool import ImageToolOptions, ImageToolTurn
-
-    image_result = ImageResult("本地画图", [image_from_bytes(b"\xff\xd8\xffimage")], None, 0.5)
-    run = mocker.AsyncMock(return_value=(image_result, None))
-
-    async def select(_session, requirements, **_kwargs):
-        if requirements.output_format == "gif":
-            raise ProviderError("本群没有满足绘图要求的模型")
-        return mocker.Mock(run=run)
-
-    mocker.patch("src.plugins.llm.shared.drawing.tool.select_image_task", side_effect=select)
-    turn = ImageToolTurn("session", "affinity", ImageToolOptions())
-    with pytest.raises(ProviderError, match=reason):
-        await turn.run(bad_prompt, use_reference=use_reference)
-    assert not turn.attempted
-    assert turn.error is not None
-    run.assert_not_awaited()
-
-    assert await turn.run("画一只猫", use_reference=False) is image_result
-    run.assert_awaited_once_with("画一只猫", session_affinity="affinity", images=None)
-    assert turn.attempted
-    assert turn.error is None

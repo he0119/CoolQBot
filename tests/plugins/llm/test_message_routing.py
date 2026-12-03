@@ -11,7 +11,7 @@ from nonebot.message import handle_event
 from nonebot.rule import TrieRule
 from nonebug import App
 
-from tests.fake import fake_group_message_event_v11
+from tests.fake import fake_group_message_event_v11, fake_private_message_event_v11
 
 
 @pytest.mark.parametrize("mode", ["chat", "draw"])
@@ -111,3 +111,83 @@ async def test_pending_turn_routes_commands_and_keeps_the_same_session(
         "/usr/bin/python 在哪",
         "/entry-normal是普通文本",
     ]
+
+
+def test_dialogue_command_is_separate_from_management(app: App):
+    """管理关键字在普通与工具增强对话中仍作为普通正文。"""
+    from src.plugins.llm import llm_cmd
+    from src.plugins.llm.plugins.chat import chat_command
+
+    result = chat_command.parse("/chat model tts quota")
+    assert result.matched
+    assert result.query("content").extract_plain_text() == "model tts quota"
+    result = chat_command.parse("/chat -a model tts quota")
+    assert result.matched
+    assert result.query("agent.value") is True
+    assert result.query("content").extract_plain_text() == "model tts quota"
+    assert not llm_cmd.command().parse("/llm 你好").matched
+
+
+@pytest.fixture
+def llm_entrypoints(app: App):
+    from src.plugins.llm import llm_cmd
+    from src.plugins.llm.plugins.chat import chat_cmd, llm_mention
+    from src.plugins.llm.plugins.draw import draw_cmd
+
+    return {"llm_cmd": llm_cmd, "chat_cmd": chat_cmd, "llm_mention": llm_mention, "draw_cmd": draw_cmd}
+
+
+@pytest.mark.parametrize("matcher_name", ["llm_cmd", "chat_cmd", "llm_mention", "draw_cmd"])
+async def test_llm_entrypoints_reject_non_message_events_before_rules(llm_entrypoints, mocker, matcher_name: str):
+    """管理、对话和绘图入口都在执行命令规则前拒绝非消息事件。"""
+    matcher = llm_entrypoints[matcher_name]
+    event = mocker.Mock()
+    event.get_type.return_value = "notice"
+
+    assert await matcher.check_perm(mocker.Mock(), event) is False
+
+
+@pytest.mark.parametrize(
+    ("matcher_name", "message"),
+    [
+        ("chat_cmd", "/chat 你好"),
+        ("chat_cmd", "/agent 你好"),
+        ("draw_cmd", "/draw 画猫"),
+        ("llm_cmd", "/llm model list"),
+    ],
+)
+async def test_llm_commands_ignore_private_messages(app: App, llm_entrypoints, matcher_name: str, message: str):
+    """对话、绘图与管理命令共享同一条非私聊规则。"""
+    matcher = llm_entrypoints[matcher_name]
+    async with app.test_matcher(matcher) as ctx:
+        adapter = get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter, self_id="123456")
+        event = fake_private_message_event_v11(
+            self_id=123456,
+            message=Message(message),
+            to_me=True,
+        )
+
+        ctx.receive_event(bot, event)
+        ctx.should_not_pass_rule(matcher)
+
+
+@pytest.mark.parametrize(
+    ("scene_type", "expected"),
+    [
+        ("PRIVATE", False),
+        ("GROUP", True),
+        ("GUILD", True),
+        ("CHANNEL_TEXT", True),
+    ],
+)
+async def test_llm_rule_rejects_only_private_scenes(app: App, mocker, scene_type: str, expected: bool):
+    """私聊不能复用群级配置，群聊、频道和子频道保持可用。"""
+    from nonebot_plugin_uninfo import Scene, SceneType
+
+    from src.plugins.llm.rules import is_non_private
+
+    session = mocker.Mock()
+    session.scene = Scene(id="scene", type=SceneType[scene_type])
+
+    assert await is_non_private(session) is expected
