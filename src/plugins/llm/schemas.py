@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryImage
     from pydantic_ai.usage import RequestUsage
 
-    from .model_support import ProviderError
+    from .providers.support import ProviderError
 
 
 def image_from_bytes(data: bytes) -> BinaryImage:
@@ -62,7 +62,6 @@ class Completion:
     usage: RequestUsage
     reasoning: str = ""
     model: str = ""
-    finish_reason: str = ""
     elapsed_seconds: float = 0.0
     images: list[BinaryImage] = field(default_factory=list)
     image_result: ImageResult | None = None

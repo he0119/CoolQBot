@@ -9,6 +9,7 @@ LLM__MODELS='[{"name":"model-a","provider":"openai_chat_completions"}]'
 ```
 """
 
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
@@ -19,12 +20,11 @@ from pydantic import (
     ConfigDict,
     Field,
     ModelWrapValidatorHandler,
+    PrivateAttr,
     ValidationError,
     field_validator,
     model_validator,
 )
-
-from .quota import QuotaConfig
 
 
 class ProviderName(StrEnum):
@@ -34,14 +34,6 @@ class ProviderName(StrEnum):
     OPENAI_RESPONSES = "openai_responses"
     ANTHROPIC_MESSAGES = "anthropic_messages"
     OPENAI_IMAGES = "openai_images"
-
-
-LEGACY_PROVIDER_NAMES: dict[str, ProviderName] = {
-    "chat": ProviderName.OPENAI_CHAT_COMPLETIONS,
-    "responses": ProviderName.OPENAI_RESPONSES,
-    "anthropic": ProviderName.ANTHROPIC_MESSAGES,
-}
-"""当前版本临时兼容的旧 Provider 名称。"""
 
 
 class ModelCapability(StrEnum):
@@ -61,6 +53,46 @@ IMAGE_GENERATION_PROVIDERS = frozenset({ProviderName.OPENAI_IMAGES, ProviderName
 
 ImageFormat = Literal["gif", "png", "jpeg", "webp"]
 ImageSize = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$")]
+
+
+class BaseQuotaConfig(BaseModel):
+    """额度查询的共用配置。"""
+
+    api_url: str = ""
+    """完整的额度接口地址；留空时 DeepSeek 优先用模型地址，Aperture 优先用全局地址。"""
+    api_key: str = ""
+    """额度接口密钥；留空时由具体 Provider 决定是否复用模型密钥。"""
+    proxy: str | None = None
+    """额度查询代理地址；留空时复用模型代理。"""
+    timeout: int = 10
+    """额度查询超时时间（秒）。"""
+
+
+class ApertureQuotaConfig(BaseQuotaConfig):
+    """Tailscale Aperture 额度接口配置。"""
+
+    provider: Literal["aperture"]
+    bucket: str = ""
+    """仅显示指定额度桶；留空时显示接口返回的全部额度桶。"""
+
+
+class DeepSeekQuotaConfig(BaseQuotaConfig):
+    """DeepSeek 官方余额接口配置。"""
+
+    provider: Literal["deepseek"]
+
+
+QuotaConfig = Annotated[ApertureQuotaConfig | DeepSeekQuotaConfig, Field(discriminator="provider")]
+"""单个模型的额度查询配置。"""
+
+
+_QUOTA_FIELD_REQUIREMENTS = {
+    "api_url": "必须是字符串",
+    "api_key": "必须是字符串",
+    "proxy": "必须是字符串或留空",
+    "timeout": "必须是整数",
+    "bucket": "必须是字符串",
+}
 
 
 class ModelConfig(BaseModel):
@@ -106,6 +138,13 @@ class ModelConfig(BaseModel):
     quota: QuotaConfig | None = None
     """该模型的额度查询配置，留空时不支持额度查询"""
 
+    _quota_config_error: str = PrivateAttr(default="")
+
+    @property
+    def quota_config_error(self) -> str:
+        """额度配置的校验错误，只包含字段名和预设提示。"""
+        return self._quota_config_error
+
     @model_validator(mode="after")
     def fill_defaults(self) -> "ModelConfig":
         if not self.model:
@@ -136,20 +175,28 @@ class ModelConfig(BaseModel):
 
     @model_validator(mode="wrap")
     @classmethod
-    def migrate_legacy_provider(cls, data: Any, handler: ModelWrapValidatorHandler["ModelConfig"]) -> "ModelConfig":
-        """临时兼容旧 Provider 名称，仅对通过校验的模型提示迁移。"""
-        legacy_name = data.get("provider") if isinstance(data, dict) else None
-        if not isinstance(legacy_name, str) or legacy_name not in LEGACY_PROVIDER_NAMES:
+    def keep_model_with_invalid_quota(
+        cls, data: Any, handler: ModelWrapValidatorHandler["ModelConfig"]
+    ) -> "ModelConfig":
+        """额度子段出错时，去掉该子段并重新校验模型。"""
+        try:
             return handler(data)
+        except ValidationError as exc:
+            errors = exc.errors(include_input=False, include_context=False, include_url=False)
+            if not isinstance(data, Mapping) or any(error["loc"][:1] != ("quota",) for error in errors):
+                raise
 
-        provider = LEGACY_PROVIDER_NAMES[legacy_name]
-        model = handler({**data, "provider": provider})
-        logger.warning(
-            "模型 Provider 配置已弃用（模型={}，旧值={}，新值={}，将在下个版本移除）",
-            model.name,
-            legacy_name,
-            provider.value,
-        )
+        model = handler({**data, "quota": None})
+        issues = []
+        for error in errors:
+            location = error["loc"]
+            if error["type"] in {"union_tag_invalid", "union_tag_not_found"}:
+                issues.append("provider 必须是 aperture 或 deepseek")
+            elif len(location) == 3 and (requirement := _QUOTA_FIELD_REQUIREMENTS.get(str(location[2]))):
+                issues.append(f"{location[2]} {requirement}")
+            else:
+                issues.append("quota 必须是包含 provider 的配置对象")
+        model._quota_config_error = "；".join(dict.fromkeys(issues))
         return model
 
 
@@ -242,7 +289,7 @@ class ScopedConfig(BaseModel):
         invalid: list[str] = []
         for index, entry in enumerate(value):
             try:
-                valid.append(ModelConfig.model_validate(entry))
+                model = ModelConfig.model_validate(entry)
             except ValidationError as exc:
                 issues = []
                 for error in exc.errors(include_input=False, include_context=False, include_url=False):
@@ -251,6 +298,10 @@ class ScopedConfig(BaseModel):
                     field = f"{location[0]}:" if location and location[0] in ModelConfig.model_fields else ""
                     issues.append(f"{field}{error['type']}")
                 invalid.append(f"models[{index}] ({', '.join(dict.fromkeys(issues))})")
+            else:
+                valid.append(model)
+                if model.quota_config_error:
+                    logger.warning("忽略 models[{}] 中无效的额度配置（{}）", index, model.quota_config_error)
 
         if not valid:
             raise ValueError(f"没有通过校验的 LLM 模型配置：{'; '.join(invalid)}")

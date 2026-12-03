@@ -14,14 +14,10 @@ from nonebot_plugin_alconna.uniseg import Image
 from nonebot_plugin_user import UserSession
 
 from ...config import ModelCapability, plugin_config
-from ...data_source import (
-    get_available_model_names,
-    get_zssm_model_name,
-    get_zssm_vision_model_name,
-)
-from ...model_support import ProviderError
-from ...reply import ReplySender, send_reaction, split_content
+from ...data_source import get_model_overview
+from ...providers.support import ProviderError
 from ...rules import NON_PRIVATE_RULE
+from ...shared.chat.reply import ReplySender, send_reaction, split_content
 from .data_source import (
     build_user_prompt,
     describe_images,
@@ -29,7 +25,6 @@ from .data_source import (
     fetch_images,
     format_explain_response,
     message_link_tool,
-    resolve_vision_fallback,
 )
 
 __plugin_meta__ = PluginMetadata(
@@ -76,68 +71,70 @@ async def zssm_handle(
     """收集被回复消息与关注点，并交给解释模式处理。"""
     current_message = content.result if content.available else UniMessage()
     reply = ext.get_reply(msg_id)
-
+    target = current_message.extract_plain_text().strip()
+    focus = ""
+    images = [segment for segment in current_message if isinstance(segment, Image)]
+    input_notices: list[str] = []
     if reply:
-        if not reply.msg:
-            await UniMessage.text("上一条消息内容为空").finish(reply_to=msg_id)
-        reply_message = reply.msg
-        if isinstance(reply_message, str):
-            reply_message = event.get_message().__class__(reply_message)
-        target_message = UniMessage.of(reply_message, bot=bot)
-        focus_message = current_message
-    else:
-        target_message = current_message
-        focus_message = UniMessage()
+        quoted = UniMessage()
+        if reply.msg:
+            reply_message = reply.msg
+            if isinstance(reply_message, str):
+                reply_message = event.get_message().__class__(reply_message)
+            quoted = UniMessage.of(reply_message, bot=bot)
+        quoted_text = quoted.extract_plain_text().strip()
+        quoted_images = [segment for segment in quoted if isinstance(segment, Image)]
+        if quoted_text or quoted_images:
+            target, focus = quoted_text, target
+            images = [*quoted_images, *images]
+        else:
+            input_notices.append("引用的消息中没有可读取的文字或图片")
 
-    target = target_message.extract_plain_text().strip()
-    focus = focus_message.extract_plain_text().strip()
-    images = [*target_message.get(Image), *focus_message.get(Image)]
     if not target and not focus and not images:
-        await UniMessage.text("请回复或输入需要解释的内容").finish(reply_to=msg_id)
+        message = f"{input_notices[0]}。请输入需要解释的内容" if input_notices else "请回复或输入需要解释的内容"
+        await UniMessage.text(message).finish(reply_to=msg_id)
 
     if not plugin_config.get_model_names():
         await UniMessage.text("未配置任何模型，请先在 .env 中配置 LLM__MODELS").finish(reply_to=msg_id)
-    names = await get_available_model_names(user.session_id)
+    overview = await get_model_overview(user.session_id)
+    names = overview.available_model_names
     if not names:
         await UniMessage.text("本群未启用任何模型，请联系超级管理员配置").finish(reply_to=msg_id)
-    text_names = [name for name in names if ModelCapability.TEXT in plugin_config.get_model(name).capabilities]
-    if not text_names:
+    if not overview.zssm_model_name:
         await UniMessage.text("本群未启用支持文本的模型，请联系超级管理员配置").finish(reply_to=msg_id)
-    model_name = selected_model.result if selected_model.available else await get_zssm_model_name(user.session_id)
+    model_name = selected_model.result if selected_model.available else overview.zssm_model_name
     if model_name not in names:
         await UniMessage.text(f"本群未启用解释模型：{model_name}，可用：{'、'.join(names)}").finish(reply_to=msg_id)
-    if model_name not in text_names:
+    capabilities = plugin_config.get_model(model_name).capabilities
+    if selected_model.available and ModelCapability.TEXT not in capabilities:
         await UniMessage.text(f"解释模型 {model_name} 未声明 text 能力，不能用于文本解释").finish(reply_to=msg_id)
-    vision_model = ""
-    try:
-        vision_model = resolve_vision_fallback(
-            model_name,
-            await get_zssm_vision_model_name(user.session_id),
-            has_images=bool(images),
-        )
-    except ValueError as e:
-        await UniMessage.text(str(e)).finish(reply_to=msg_id)
 
     logger.info(
-        "解释模式开始（模型={}，视觉模型={}，目标字符={}，关注字符={}，图片={}）",
+        "解释模式开始（模型={}，目标字符={}，关注字符={}，图片={}）",
         model_name,
-        vision_model or "无需",
         len(target),
         len(focus),
         len(images),
     )
     await send_reaction("thinking", message_id=msg_id)
     stage = "输入准备"
-    from ...handler import LLMHandler
+    from ...shared.chat.handler import LLMHandler
 
     handler: LLMHandler | None = None
     try:
-        image_contents = await fetch_images(images, event, bot, state)
+        image_contents, image_notices = await fetch_images(images, event, bot, state)
+        input_notices.extend(image_notices)
+        if not target and not focus and not image_contents:
+            raise ValueError("。".join(input_notices))
         urls = extract_urls(target, focus)[: max(0, plugin_config.zssm_max_resources)]
         image_descriptions = ""
         vision_completion = None
         final_images = image_contents or None
-        if image_contents and vision_model:
+        if image_contents and ModelCapability.VISION not in capabilities:
+            stage = "视觉模型选择"
+            vision_model = overview.zssm_vision_model_name
+            if not vision_model:
+                raise ValueError("解释模型未声明 vision 能力，且本群没有已启用并声明 vision 能力的模型")
             stage = "视觉模型请求"
             image_descriptions, vision_completion = await describe_images(vision_model, image_contents)
             final_images = None
@@ -171,6 +168,8 @@ async def zssm_handle(
             completion.model = f"{vision_completion.model}→{completion.model}"
         content_text, _ = split_content(completion)
         completion.content = format_explain_response(content_text)
+        if input_notices:
+            completion.content = f"{'。'.join(input_notices)}。\n\n{completion.content}"
     except (ProviderError, ValueError) as e:
         logger.warning(
             "解释模式失败（会话={}，模型={}，阶段={}，错误类型={}，错误={}）",

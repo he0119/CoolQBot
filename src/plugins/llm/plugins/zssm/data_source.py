@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING, cast
 from nonebot.log import logger
 from nonebot_plugin_alconna import image_fetch
 
-from ...config import ModelCapability, plugin_config
-from ...content import extract_pdf_text
-from ...reply import split_content
+from ...config import plugin_config
 from ...schemas import image_from_bytes
+from ...shared.chat.content import extract_pdf_text
+from ...shared.chat.reply import split_content
 from ...tools import configured_web_fetch_tool
 
 if TYPE_CHECKING:
@@ -31,9 +31,29 @@ if TYPE_CHECKING:
     from ...schemas import Completion
     from ...tools import ToolContext
 
-URL_PATTERN = re.compile(r"https?://[^\s<>\"'，。；：！？、（）【】《》「」『』]+", re.IGNORECASE)
-TRAILING_URL_PUNCTUATION = ".,;:!?，。；：！？、)]}）】》」』"
+URL_START = re.compile(r"https?://", re.IGNORECASE)
+URL_DELIMITERS = frozenset("<>\"'，。；：！？、")
+URL_BRACKETS = {"(": ")", "[": "]", "{": "}", "（": "）", "【": "】", "《": "》", "「": "」", "『": "』"}
+URL_CLOSING_BRACKETS = frozenset(URL_BRACKETS.values())
+# 去掉网址末尾的常见标点和未配对左括号。
+URL_TRAILING_CHARS = ".,;:!?" + "".join(URL_BRACKETS)
 VISION_PROMPT = Path(__file__).with_name("vision_prompt.txt").read_text(encoding="utf-8")
+
+
+def _url_end(text: str, start: int) -> int:
+    """将未配对的右括号视为网址边界。"""
+    expected_closings: list[str] = []
+    for index in range(start, len(text)):
+        char = text[index]
+        if char.isspace() or char in URL_DELIMITERS:
+            return index
+        if char in URL_BRACKETS:
+            expected_closings.append(URL_BRACKETS[char])
+        elif char in URL_CLOSING_BRACKETS:
+            if not expected_closings or char != expected_closings[-1]:
+                return index
+            expected_closings.pop()
+    return len(text)
 
 
 def extract_urls(*texts: str) -> list[str]:
@@ -41,9 +61,13 @@ def extract_urls(*texts: str) -> list[str]:
     urls: list[str] = []
     seen: set[str] = set()
     for text in texts:
-        for match in URL_PATTERN.finditer(text):
-            url = match.group(0).rstrip(TRAILING_URL_PUNCTUATION)
-            if url and url not in seen:
+        end = 0
+        for match in URL_START.finditer(text):
+            if match.start() < end:
+                continue
+            end = _url_end(text, match.end())
+            url = text[match.start() : end].rstrip(URL_TRAILING_CHARS)
+            if len(url) > len(match[0]) and url not in seen:
                 seen.add(url)
                 urls.append(url)
     return urls
@@ -97,55 +121,46 @@ def format_explain_response(content: str) -> str:
     return output.strip()
 
 
-def resolve_vision_fallback(model_name: str, vision_model_name: str, *, has_images: bool) -> str:
-    """按模型能力决定是否需要独立视觉模型。"""
-    if not has_images or ModelCapability.VISION in plugin_config.get_model(model_name).capabilities:
-        return ""
-
-    if not vision_model_name:
-        raise ValueError("解释模型未声明 vision 能力，且本群没有已启用并声明 vision 能力的模型")
-    try:
-        vision_model = plugin_config.get_model(vision_model_name)
-    except ValueError as e:
-        names = "、".join(plugin_config.get_model_names())
-        raise ValueError(f"视觉模型未启用：{vision_model_name}，可用：{names}") from e
-    if ModelCapability.VISION not in vision_model.capabilities:
-        raise ValueError(f"视觉模型 {vision_model_name} 未声明 vision 能力")
-    return vision_model_name
-
-
 async def fetch_images(
     images: list[Image],
     event: Event,
     bot: Bot,
     state: T_State,
-) -> list[BinaryImage]:
-    """通过 Alconna 的跨适配器下载器获取图片。"""
+) -> tuple[list[BinaryImage], list[str]]:
+    """下载可用的图片，按原顺序记录无法读取的图片。"""
     if len(images) > plugin_config.zssm_max_images:
         raise ValueError(f"图片数量超过限制，最多 {plugin_config.zssm_max_images} 张")
 
     if images:
         logger.info("开始读取 {} 张图片", len(images))
     contents: list[BinaryImage] = []
-    for image in images:
-        data = await image_fetch(event, bot, state, image)
+    issues: list[str] = []
+    for index, image in enumerate(images, start=1):
+        try:
+            data = await image_fetch(event, bot, state, image)
+        except Exception as error:
+            # 各适配器可能抛出不同的下载错误，继续处理其余图片。
+            logger.warning("第 {} 张图片下载失败（错误类型={}）", index, type(error).__name__)
+            data = None
         if not data:
-            raise ValueError("图片读取失败")
+            issues.append(f"第 {index} 张图片读取失败")
+            continue
         if len(data) > plugin_config.zssm_max_image_bytes:
             limit = plugin_config.zssm_max_image_bytes / 1024 / 1024
             raise ValueError(f"图片超过 {limit:g} MiB 限制")
-        contents.append(image_from_bytes(data))
+        try:
+            contents.append(image_from_bytes(data))
+        except ValueError as error:
+            issues.append(f"第 {index} 张图片无法读取：{error}")
     if contents:
         logger.info("已读取 {} 张图片，共 {} 字节", len(contents), sum(len(item.data) for item in contents))
-    return contents
+    return contents, issues
 
 
 async def describe_images(model_name: str, images: list[BinaryImage]) -> tuple[str, Completion]:
-    """使用统一 LLM Provider 调用专用视觉模型描述图片。"""
-    if ModelCapability.VISION not in plugin_config.get_model(model_name).capabilities:
-        raise ValueError(f"视觉模型 {model_name} 未声明 vision 能力")
+    """让已经选定的视觉模型描述读到的图片。"""
     logger.info("调用视觉模型 {} 描述 {} 张图片", model_name, len(images))
-    from ...handler import LLMHandler
+    from ...shared.chat.handler import LLMHandler
 
     handler = LLMHandler(
         model_name,

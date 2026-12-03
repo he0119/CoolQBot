@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from nonebot import get_loaded_plugins
 
 from ..config import plugin_config
-from ..model_support import USER_AGENT, ProviderError
+from ..providers.support import USER_AGENT, ProviderError
 
 if TYPE_CHECKING:
     from pydantic_ai import Tool
@@ -44,7 +44,7 @@ def collect_tools(*, enable_tools: bool, allow_image: bool) -> list[Tool[ToolCon
 
     tools: list[Tool[ToolContext]] = []
     if allow_image:
-        from .image import generate_image
+        from ..shared.drawing.tool import generate_image
 
         tools.append(Tool(generate_image, name=IMAGE_TOOL_NAME, docstring_format="google"))
     if not enable_tools:
