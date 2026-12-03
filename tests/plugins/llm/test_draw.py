@@ -452,7 +452,7 @@ async def test_draw_continues_after_bad_attachment_and_failed_request(app: App, 
 
     from src.plugins.llm.config import ModelConfig, plugin_config
     from src.plugins.llm.data_source import set_available_model_names
-    from src.plugins.llm.drawing.command import draw_cmd
+    from src.plugins.llm.plugins.draw import draw_cmd
 
     model = ModelConfig(
         name="painter",
@@ -519,7 +519,7 @@ async def test_chat_can_read_attachment_with_generate_only_image_model(app: App,
     await set_available_model_names(SESSION, [text.name, image.name])
     get_images = mocker.patch("src.plugins.llm.chat.content.image_fetch", return_value=PNG)
     select_image = mocker.patch("src.plugins.llm.drawing.service.get_image_model_candidates")
-    mocker.patch("src.plugins.llm.chat.command.send_reaction")
+    mocker.patch("src.plugins.llm.plugins.chat.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     chat = respx_mock.post("https://chat.example.com/v1/chat/completions").mock(
         return_value=httpx.Response(200, json=make_chat_reply("这是一只猫", model="vision-chat")),
@@ -549,7 +549,7 @@ async def test_chat_image_limit_and_failed_summary_preserve_image_and_history(ap
     )
     mocker.patch.object(plugin_config, "models", [text, image])
     await set_available_model_names(SESSION, ["chat", "painter"])
-    mocker.patch("src.plugins.llm.chat.command.send_reaction")
+    mocker.patch("src.plugins.llm.plugins.chat.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     tool_calls = [
         {

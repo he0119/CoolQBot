@@ -11,6 +11,7 @@ from nonebot.adapters import Bot, Event
 from nonebot.log import logger
 from nonebot.matcher import Matcher
 from nonebot.permission import MESSAGE
+from nonebot.plugin import PluginMetadata, inherit_supported_adapters
 from nonebot.typing import T_State
 from nonebot_plugin_alconna import (
     Alconna,
@@ -29,19 +30,26 @@ from nonebot_plugin_user import UserSession
 
 from src.utils.permission import SuperUserShortcutExtension
 
-from ..config import ModelCapability, plugin_config
-from ..data_source import get_available_model_names, get_model_name, get_tts_model
-from ..drawing.command import ImageOptions, draw_options, handle_draw
-from ..providers.support import ProviderError
-from ..rules import MENTION_RULE, NON_PRIVATE_RULE, is_follow_up_message
-from .content import extract_dialogue_content, extract_follow_up
-from .reply import ReplySender, send_reaction
+from ...chat.content import extract_dialogue_content, extract_follow_up
+from ...chat.reply import ReplySender, send_reaction
+from ...config import ModelCapability, plugin_config
+from ...data_source import get_available_model_names, get_model_name, get_tts_model
+from ...drawing.command import ImageOptions, draw_options, handle_draw
+from ...providers.support import ProviderError
+from ...rules import MENTION_RULE, NON_PRIVATE_RULE, is_follow_up_message
 
 if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryImage
 
-    from ..schemas import Completion
-    from .handler import LLMHandler
+    from ...chat.handler import LLMHandler
+    from ...schemas import Completion
+
+__plugin_meta__ = PluginMetadata(
+    name="大模型对话",
+    description="与大模型对话，可按次启用工具增强模式",
+    usage="使用 /chat 对话（可加 -a 启用工具、-i 允许按需生图），也可在群聊中 @机器人 你好",
+    supported_adapters=inherit_supported_adapters("nonebot_plugin_alconna", "nonebot_plugin_user"),
+)
 
 chat_command = Alconna(
     "chat",
@@ -55,7 +63,7 @@ chat_command = Alconna(
     Option("-d|--draw", default=False, action=store_true, help_text="直接使用本群生图模型绘图"),
     Option("-i|--image", default=False, action=store_true, help_text="允许模型按需调用本群生图模型"),
     meta=CommandMeta(
-        description="与大模型对话，可按次启用工具增强模式",
+        description=__plugin_meta__.description,
         example="/chat 你好，或使用 /chat -a 查询成都天气",
     ),
 )
@@ -177,14 +185,14 @@ async def _create_dialogue(
 
     image_tool = None
     if allow_image:
-        from ..drawing.tool import ImageToolOptions
+        from ...drawing.tool import ImageToolOptions
 
         try:
             image_tool = ImageToolOptions(image_options.name, image_options.requirements())
         except ProviderError as error:
             raise LLMSetupError(str(error), at_sender=True) from error
 
-    from .handler import LLMHandler
+    from ...chat.handler import LLMHandler
 
     handler = LLMHandler(
         name,

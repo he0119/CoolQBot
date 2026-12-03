@@ -23,9 +23,9 @@ async def test_pending_turn_routes_commands_and_keeps_the_same_session(
     from nonebot_plugin_uninfo.adapters import INFO_FETCHER_MAPPING
     from pydantic_ai.messages import ModelRequest
 
-    from src.plugins.llm.chat import command as chat
     from src.plugins.llm.config import plugin_config
     from src.plugins.llm.drawing import command as drawing
+    from src.plugins.llm.plugins import chat, draw
 
     waiting = asyncio.Queue()
 
@@ -47,7 +47,7 @@ async def test_pending_turn_routes_commands_and_keeps_the_same_session(
         mocker.patch.object(chat, "_create_dialogue", return_value=dialogue)
         mocker.patch.object(chat, "send_reaction")
     else:
-        entry = drawing.draw_cmd
+        entry = draw.draw_cmd
         ask = mocker.AsyncMock(return_value=(object(), ModelRequest([])))
         task = mocker.Mock(run=ask)
         mocker.patch.object(drawing, "select_image_task", return_value=task)

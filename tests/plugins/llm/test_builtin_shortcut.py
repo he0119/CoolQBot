@@ -31,10 +31,10 @@ def model_env(mocker):
         api_key="sk-test",
     )
     mocker.patch.object(plugin_config, "models", [config])
-    mocker.patch("src.plugins.llm.chat.command.get_available_model_names", return_value=["test-model"])
-    mocker.patch("src.plugins.llm.chat.command.get_model_name", return_value="test-model")
+    mocker.patch("src.plugins.llm.plugins.chat.get_available_model_names", return_value=["test-model"])
+    mocker.patch("src.plugins.llm.plugins.chat.get_model_name", return_value="test-model")
     mocker.patch("src.plugins.llm.chat.handler.perf_counter", side_effect=[10.0, 15.1])
-    mocker.patch("src.plugins.llm.chat.command.send_reaction")
+    mocker.patch("src.plugins.llm.plugins.chat.send_reaction")
     return config
 
 
@@ -43,7 +43,7 @@ def shortcut_state():
     """打开命令解析缓存（测试环境默认关闭），并在用例结束后还原注册状态。"""
     from arclet.alconna import command_manager
 
-    from src.plugins.llm import chat_cmd
+    from src.plugins.llm.plugins.chat import chat_cmd
 
     command = chat_cmd.command()
     disabled = set(command.namespace_config.disable_builtin_options)

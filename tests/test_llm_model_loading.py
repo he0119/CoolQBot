@@ -1,10 +1,11 @@
-"""Probe LLM model configuration in a fresh NoneBot process."""
+"""Probe LLM model configuration and command loading in a fresh NoneBot process."""
 
 import asyncio
 import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import nonebot
 import pytest
@@ -46,6 +47,11 @@ def test_independent_model_loading(tmp_path: Path, scenario: str):
     assert "sensitive-model-key" not in logs
 
 
+@pytest.mark.parametrize("first", ["chat", "draw"])
+def test_command_entries_load_separately(tmp_path: Path, first: str):
+    _run_probe(f"{first}-only", tmp_path)
+
+
 async def _probe_model_loading(scenario: str, data_dir: Path):
     bad_chat = {
         "name": "bad-chat",
@@ -66,6 +72,8 @@ async def _probe_model_loading(scenario: str, data_dir: Path):
         models = [
             {"name": "good-chat", "quota": {"provider": "sensitive-model-input", "api_key": "sensitive-model-key"}}
         ]
+    elif scenario in ("chat-only", "draw-only"):
+        models = []
     else:
         models = [bad_chat, bad_image]
 
@@ -82,10 +90,26 @@ async def _probe_model_loading(scenario: str, data_dir: Path):
         assert nonebot.load_plugin(PLUGIN_ROOT + "llm") is None
         return
 
+    if scenario in ("chat-only", "draw-only"):
+        selected = scenario.removesuffix("-only")
+        sibling = "draw" if selected == "chat" else "chat"
+        with patch.object(nonebot, "load_plugins", return_value=set()):
+            parent = _load("llm")
+        assert not parent.sub_plugins
+        for entry in ("chat", "draw"):
+            assert f"{PLUGIN_ROOT}llm.plugins.{entry}" not in sys.modules
+        child = _load(f"llm.plugins.{selected}")
+        assert child.parent_plugin is parent
+        assert parent.sub_plugins == {child}
+        assert len(child.matcher) == (2 if selected == "chat" else 1)
+        assert f"{PLUGIN_ROOT}llm.plugins.{sibling}" not in sys.modules
+        return
+
     plugin = _load("llm")
-    from src.plugins.llm.chat.command import chat_cmd
+    from src.plugins.llm import llm_cmd
     from src.plugins.llm.config import ModelCapability, ModelConfig, plugin_config
-    from src.plugins.llm.drawing.command import draw_cmd
+    from src.plugins.llm.plugins.chat import chat_cmd, llm_mention
+    from src.plugins.llm.plugins.draw import draw_cmd
 
     names = {
         "bad-chat": ["good-image"],
@@ -93,8 +117,16 @@ async def _probe_model_loading(scenario: str, data_dir: Path):
         "bad-quota": ["good-chat"],
     }[scenario]
     capability = ModelCapability.IMAGE_GENERATION if scenario == "bad-chat" else ModelCapability.TEXT
-    assert chat_cmd.plugin is plugin
-    assert draw_cmd.plugin is plugin
+    assert plugin.matcher == {llm_cmd}
+    assert {child.id_ for child in plugin.sub_plugins} == {"llm:chat", "llm:draw", "llm:quota", "llm:zssm"}
+    chat_plugin = nonebot.get_plugin("llm:chat")
+    assert chat_plugin is not None
+    assert chat_plugin.metadata is not None
+    assert chat_plugin.matcher == {chat_cmd, llm_mention}
+    draw_plugin = nonebot.get_plugin("llm:draw")
+    assert draw_plugin is not None
+    assert draw_plugin.metadata is not None
+    assert draw_plugin.matcher == {draw_cmd}
     assert plugin_config.get_model_names() == names
     for name in names:
         assert isinstance(plugin_config.get_model(name), ModelConfig)

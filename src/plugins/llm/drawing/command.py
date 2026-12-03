@@ -1,36 +1,22 @@
-"""直接绘图命令和同一生图模型的多轮会话。"""
+"""绘图入口和对话共用的绘图选项与执行流程。"""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from arclet.alconna import AllParam, store_true
+from arclet.alconna import store_true
 from nonebot.adapters import Bot, Event
 from nonebot.log import logger
 from nonebot.matcher import Matcher
-from nonebot.permission import MESSAGE
 from nonebot.typing import T_State
-from nonebot_plugin_alconna import (
-    Alconna,
-    Args,
-    CommandMeta,
-    Match,
-    MsgId,
-    Option,
-    Query,
-    UniMessage,
-    on_alconna,
-)
-from nonebot_plugin_alconna.builtins.extensions.telegram import TelegramSlashExtension
+from nonebot_plugin_alconna import Args, Match, MsgId, Option, UniMessage
 from nonebot_plugin_user import UserSession
-
-from src.utils.permission import SuperUserShortcutExtension
 
 from ..chat.content import extract_dialogue_content, extract_follow_up
 from ..chat.reply import send_image_result, send_reaction
 from ..config import plugin_config
 from ..providers.support import ProviderError
-from ..rules import NON_PRIVATE_RULE, is_follow_up_message
+from ..rules import is_follow_up_message
 from .requirements import HD_SIZE, ImageRequirements
 from .service import ImageTask, format_image_failure, prepare_image, select_image_task
 
@@ -71,28 +57,6 @@ class ImageOptions:
     @property
     def supplied(self) -> bool:
         return bool(self.name or self.output_format or self.size or self.hd or self.frames)
-
-
-draw_command = Alconna(
-    "draw",
-    Args["content?#描述", AllParam],
-    Option("-c|--context", default=False, action=store_true, help_text="使用同一 Responses 生图模型续画"),
-    Option("--model", Args["model#生图配置名", str], help_text="旧选项已改义，现为 --image-model 的别名"),
-    *draw_options(),
-    meta=CommandMeta(
-        description="直接使用本群生图模型，识别描述中的格式、尺寸和宽高比",
-        example="/draw 画一张 1024 像素见方的动态贴纸",
-    ),
-)
-
-draw_cmd = on_alconna(
-    draw_command,
-    use_cmd_start=True,
-    block=True,
-    rule=NON_PRIVATE_RULE,
-    permission=MESSAGE,
-    extensions=[TelegramSlashExtension(), SuperUserShortcutExtension()],
-)
 
 
 @dataclass(frozen=True)
@@ -226,35 +190,3 @@ async def handle_draw(
             reply_message_id,
             continuing=True,
         )
-
-
-@draw_cmd.handle()
-async def draw_handle(
-    bot: Bot,
-    event: Event,
-    state: T_State,
-    msg_id: MsgId,
-    user: UserSession,
-    content: Match[UniMessage],
-    use_context: Query[bool] = Query("context.value", False),
-    model_name: Query[str] = Query("model.model", ""),
-    image_name: Query[str] = Query("image_model.name", ""),
-    image_format: Query[str] = Query("format.type", ""),
-    image_size: Query[str] = Query("size.size", ""),
-    image_hd: Query[bool] = Query("hd.value", False),
-    image_frames: Query[str] = Query("frames.count", ""),
-) -> None:
-    await handle_draw(
-        draw_cmd,
-        bot,
-        event,
-        state,
-        msg_id,
-        user,
-        content,
-        use_context=use_context.result,
-        legacy_name=model_name.result,
-        image_options=ImageOptions(
-            image_name.result, image_format.result, image_size.result, image_hd.result, image_frames.result
-        ),
-    )
