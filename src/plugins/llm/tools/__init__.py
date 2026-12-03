@@ -44,7 +44,7 @@ def collect_tools(*, enable_tools: bool, allow_image: bool) -> list[Tool[ToolCon
 
     tools: list[Tool[ToolContext]] = []
     if allow_image:
-        from ..drawing.tool import generate_image
+        from ..shared.drawing.tool import generate_image
 
         tools.append(Tool(generate_image, name=IMAGE_TOOL_NAME, docstring_format="google"))
     if not enable_tools:

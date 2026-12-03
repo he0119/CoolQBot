@@ -30,19 +30,19 @@ from nonebot_plugin_user import UserSession
 
 from src.utils.permission import SuperUserShortcutExtension
 
-from ...chat.content import extract_dialogue_content, extract_follow_up
-from ...chat.reply import ReplySender, send_reaction
 from ...config import ModelCapability, plugin_config
 from ...data_source import get_available_model_names, get_model_name, get_tts_model
-from ...drawing.command import ImageOptions, draw_options, handle_draw
 from ...providers.support import ProviderError
 from ...rules import MENTION_RULE, NON_PRIVATE_RULE, is_follow_up_message
+from ...shared.chat.content import extract_dialogue_content, extract_follow_up
+from ...shared.chat.reply import ReplySender, send_reaction
+from ...shared.drawing.command import ImageOptions, draw_options, handle_draw
 
 if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryImage
 
-    from ...chat.handler import LLMHandler
     from ...schemas import Completion
+    from ...shared.chat.handler import LLMHandler
 
 __plugin_meta__ = PluginMetadata(
     name="大模型对话",
@@ -185,14 +185,14 @@ async def _create_dialogue(
 
     image_tool = None
     if allow_image:
-        from ...drawing.tool import ImageToolOptions
+        from ...shared.drawing.tool import ImageToolOptions
 
         try:
             image_tool = ImageToolOptions(image_options.name, image_options.requirements())
         except ProviderError as error:
             raise LLMSetupError(str(error), at_sender=True) from error
 
-    from ...chat.handler import LLMHandler
+    from ...shared.chat.handler import LLMHandler
 
     handler = LLMHandler(
         name,

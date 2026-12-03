@@ -1149,7 +1149,7 @@ async def test_endpoints(app: App, respx_mock: MockRouter, provider_name: str, p
 async def test_images_provider_generates(app: App, respx_mock: MockRouter):
     """生图模型通过 Image API 生成图片，请求体带上模型和输出参数。"""
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing.providers import ImagesClient
+    from src.plugins.llm.shared.drawing.providers import ImagesClient
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
     route = respx_mock.post("https://api.example.com/images/generations").mock(
@@ -1300,8 +1300,8 @@ async def test_responses_stream_without_terminal_event_raises(
 
 async def test_responses_image_generation_call_parses_and_validates_image(app: App, respx_mock: MockRouter):
     """Responses 的图片结果保留图片字节，图片格式异常会报错。"""
-    from src.plugins.llm.drawing.responses import responses_images
     from src.plugins.llm.providers.support import ProviderError
+    from src.plugins.llm.shared.drawing.responses import responses_images
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
     valid = make_responses_reply([responses_image(base64.b64encode(png).decode())])
@@ -1346,7 +1346,7 @@ def test_capabilities_must_match_provider(app: App):
 @respx.mock(assert_all_called=True)
 async def test_generate_images_with_responses_model(app: App, respx_mock: MockRouter):
     """既能对话又能生图的 Responses 模型，通过强制原生 image_generation 工具生图。"""
-    from src.plugins.llm.drawing.providers import generate_images
+    from src.plugins.llm.shared.drawing.providers import generate_images
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
     route = respx_mock.post("https://api.example.com/responses").mock(
@@ -1376,8 +1376,8 @@ async def test_generate_images_with_responses_model(app: App, respx_mock: MockRo
 @respx.mock(assert_all_called=True)
 async def test_generate_images_requires_image_output(app: App, respx_mock: MockRouter):
     """Responses 模型只回了文字、没有图片时报错。"""
-    from src.plugins.llm.drawing.providers import generate_images
     from src.plugins.llm.providers.support import ProviderError
+    from src.plugins.llm.shared.drawing.providers import generate_images
 
     respx_mock.post("https://api.example.com/responses").mock(
         return_value=httpx.Response(200, json=make_responses_reply([responses_text("这里只回复了文字")]))
@@ -1389,8 +1389,8 @@ async def test_generate_images_requires_image_output(app: App, respx_mock: MockR
 
 async def test_generate_images_rejects_suspended_response(app: App, respx_mock: MockRouter):
     """独立绘图只发一次请求，后台任务还没结束时不能交付图片。"""
-    from src.plugins.llm.drawing.providers import generate_images
     from src.plugins.llm.providers.support import ProviderError
+    from src.plugins.llm.shared.drawing.providers import generate_images
 
     background = {"background": True, "store": True}
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
@@ -1410,8 +1410,8 @@ async def test_generate_images_rejects_suspended_response(app: App, respx_mock: 
 @respx.mock(assert_all_called=True)
 async def test_images_provider_generation_error(app: App, respx_mock: MockRouter):
     """图片接口报告的标准 HTTP 错误提示会保留下来。"""
-    from src.plugins.llm.drawing.providers import ImagesClient
     from src.plugins.llm.providers.support import ProviderError
+    from src.plugins.llm.shared.drawing.providers import ImagesClient
 
     respx_mock.post("https://api.example.com/images/generations").respond(
         400,
@@ -1424,7 +1424,7 @@ async def test_images_provider_generation_error(app: App, respx_mock: MockRouter
 @respx.mock(assert_all_called=True)
 async def test_images_provider_without_usage_and_session_affinity(app: App, respx_mock: MockRouter):
     """区分未返回用量与明确的零用量，并发送会话头。"""
-    from src.plugins.llm.drawing.providers import ImagesClient
+    from src.plugins.llm.shared.drawing.providers import ImagesClient
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
     route = respx_mock.post("https://api.example.com/images/generations").mock(
@@ -1438,8 +1438,8 @@ async def test_images_provider_without_usage_and_session_affinity(app: App, resp
 
 async def test_images_provider_network_errors(app: App, respx_mock: MockRouter):
     """超时和连接错误都要转成 ProviderError。"""
-    from src.plugins.llm.drawing.providers import ImagesClient
     from src.plugins.llm.providers.support import ProviderError
+    from src.plugins.llm.shared.drawing.providers import ImagesClient
 
     respx_mock.post("https://api.example.com/images/generations").mock(side_effect=httpx.ReadTimeout("slow"))
     with pytest.raises(ProviderError, match="超时"):

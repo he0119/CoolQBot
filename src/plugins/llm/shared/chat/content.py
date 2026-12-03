@@ -14,8 +14,8 @@ from nonebot_plugin_alconna import Image, Reply, UniMessage, get_message_id, ima
 from nonebot_plugin_alconna.uniseg import reply_fetch
 from PIL import Image as PILImage
 
-from ..config import plugin_config
-from ..schemas import image_from_bytes
+from ...config import plugin_config
+from ...schemas import image_from_bytes
 
 if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryContent, BinaryImage

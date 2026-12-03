@@ -28,7 +28,7 @@ def _retry_errors(part: ToolReturnPart) -> list[tuple[str, list[str | int]]]:
 async def test_tool_context_comes_from_the_session(app: App, mocker: MockerFixture, ask_with_function_model):
     from src.plugins.llm.tools import ToolContext
 
-    logger_info = mocker.patch("src.plugins.llm.chat.handler.logger.info")
+    logger_info = mocker.patch("src.plugins.llm.shared.chat.handler.logger.info")
     received = []
 
     class Scores(BaseModel):
@@ -150,7 +150,7 @@ async def test_agent_retries_invalid_arguments_without_running_the_tool(app: App
 
 
 async def test_agent_toolset_logs_metadata_without_values(app: App, mocker: MockerFixture, ask_with_function_model):
-    logger_info = mocker.patch("src.plugins.llm.chat.handler.logger.info")
+    logger_info = mocker.patch("src.plugins.llm.shared.chat.handler.logger.info")
 
     def lookup(query: str, api_key: str) -> str:
         return "private-result"
@@ -189,8 +189,8 @@ async def test_agent_toolset_requires_draw_context(app: App):
 
 
 async def test_agent_toolset_keeps_generated_image_in_metadata(app: App, mocker: MockerFixture):
-    from src.plugins.llm.drawing.tool import ImageToolContext, ImageToolOptions, ImageToolTurn
     from src.plugins.llm.schemas import ImageResult, image_from_bytes
+    from src.plugins.llm.shared.drawing.tool import ImageToolContext, ImageToolOptions, ImageToolTurn
     from src.plugins.llm.tools import IMAGE_TOOL_NAME, ToolContext, collect_tools
 
     image = image_from_bytes(b"\xff\xd8\xffimage")
@@ -202,7 +202,7 @@ async def test_agent_toolset_keeps_generated_image_in_metadata(app: App, mocker:
         await sleep(0)
         return image_task
 
-    select_image_task = mocker.patch("src.plugins.llm.drawing.tool.select_image_task", side_effect=select)
+    select_image_task = mocker.patch("src.plugins.llm.shared.drawing.tool.select_image_task", side_effect=select)
     turn = ImageToolTurn("session", "affinity", ImageToolOptions())
 
     def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
@@ -248,9 +248,9 @@ async def test_agent_toolset_keeps_generated_image_in_metadata(app: App, mocker:
     ],
 )
 async def test_image_tool_can_retry_after_preflight_failure(app, mocker, bad_prompt, use_reference, reason):
-    from src.plugins.llm.drawing.tool import ImageToolOptions, ImageToolTurn
     from src.plugins.llm.providers.support import ProviderError
     from src.plugins.llm.schemas import ImageResult, image_from_bytes
+    from src.plugins.llm.shared.drawing.tool import ImageToolOptions, ImageToolTurn
 
     image_result = ImageResult("本地画图", [image_from_bytes(b"\xff\xd8\xffimage")], None, 0.5)
     run = mocker.AsyncMock(return_value=(image_result, None))
@@ -260,7 +260,7 @@ async def test_image_tool_can_retry_after_preflight_failure(app, mocker, bad_pro
             raise ProviderError("本群没有满足绘图要求的模型")
         return mocker.Mock(run=run)
 
-    mocker.patch("src.plugins.llm.drawing.tool.select_image_task", side_effect=select)
+    mocker.patch("src.plugins.llm.shared.drawing.tool.select_image_task", side_effect=select)
     turn = ImageToolTurn("session", "affinity", ImageToolOptions())
     with pytest.raises(ProviderError, match=reason):
         await turn.run(bad_prompt, use_reference=use_reference)

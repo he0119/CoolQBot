@@ -13,11 +13,11 @@ from nonebot_plugin_alconna.builtins.extensions.reply import ReplyRecordExtensio
 from nonebot_plugin_alconna.uniseg import Image
 from nonebot_plugin_user import UserSession
 
-from ...chat.reply import ReplySender, send_reaction, split_content
 from ...config import ModelCapability, plugin_config
 from ...data_source import get_model_overview
 from ...providers.support import ProviderError
 from ...rules import NON_PRIVATE_RULE
+from ...shared.chat.reply import ReplySender, send_reaction, split_content
 from .data_source import (
     build_user_prompt,
     describe_images,
@@ -118,7 +118,7 @@ async def zssm_handle(
     )
     await send_reaction("thinking", message_id=msg_id)
     stage = "输入准备"
-    from ...chat.handler import LLMHandler
+    from ...shared.chat.handler import LLMHandler
 
     handler: LLMHandler | None = None
     try:

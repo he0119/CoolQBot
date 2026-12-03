@@ -9,8 +9,8 @@ from pydantic_ai.messages import FilePart, ModelRequest, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.native_tools import ImageGenerationTool
 
-from ..providers.support import ImageResponseError, ProviderError
-from ..schemas import image_from_bytes
+from ...providers.support import ImageResponseError, ProviderError
+from ...schemas import image_from_bytes
 from .openai_limits import supports_official_image_edits, uses_official_image_api
 from .options import (
     ANIMATION_FIELDS,
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryImage, ModelMessage, ModelResponse
     from pydantic_ai.native_tools import OpenAIImageGenerationToolSettings
 
-    from ..config import ModelConfig
+    from ...config import ModelConfig
     from .options import ImageRequestOptions
 
 
@@ -159,7 +159,7 @@ async def generate_responses_images(
     images: list[BinaryImage] | None = None,
     history: Sequence[ModelMessage] = (),
 ) -> GeneratedImages:
-    from ..providers.model import open_model, user_prompt
+    from ...providers.model import open_model, user_prompt
 
     if images and "vision" not in config.capabilities:
         raise ProviderError("未声明 vision 能力，不能使用参考图")

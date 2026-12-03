@@ -13,7 +13,6 @@ from nonebot_plugin_user import UserSession
 from src.utils.helpers import admin_permission
 from src.utils.permission import SUPERUSER
 
-from .chat.tts import TTSError, get_tts_models
 from .config import ModelCapability, plugin_config
 from .data_source import (
     clear_available_model_names,
@@ -31,6 +30,7 @@ from .data_source import (
     set_zssm_vision_model_name,
 )
 from .rules import NON_PRIVATE_RULE
+from .shared.chat.tts import TTSError, get_tts_models
 
 # Discord 原生斜杠无法完整翻译根参数与选项或嵌套管理树；Discord 继续使用普通消息命令。
 llm_cmd = on_alconna(

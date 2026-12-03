@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryImage, ModelRequest
     from pydantic_ai.usage import RequestUsage
 
-    from ..config import ImageFormat, ModelConfig
+    from ...config import ImageFormat, ModelConfig
 
 
 _STATIC_FORMATS = frozenset({"png", "jpeg", "webp"})

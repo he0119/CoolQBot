@@ -91,8 +91,8 @@ def ask_with_function_model(monkeypatch: pytest.MonkeyPatch):
     """让实际会话处理器使用本地函数模拟模型回复。"""
     from pydantic_ai.models.function import FunctionModel
 
-    from src.plugins.llm.chat import handler
     from src.plugins.llm.config import ModelConfig, plugin_config
+    from src.plugins.llm.shared.chat import handler
 
     async def ask(model: FunctionDef, *, tools: list[Tool] | None = None, session_id: str = "") -> Completion:
         @asynccontextmanager

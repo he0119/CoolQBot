@@ -19,7 +19,7 @@ from .tts import TTSError, text_to_speech
 if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryImage
 
-    from ..schemas import Completion, ImageResult
+    from ...schemas import Completion, ImageResult
 
 THINK_PATTERN = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 """部分服务商把推理内容混在正文的 think 标签里"""

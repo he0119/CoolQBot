@@ -12,11 +12,11 @@ from nonebot.typing import T_State
 from nonebot_plugin_alconna import Args, Match, MsgId, Option, UniMessage
 from nonebot_plugin_user import UserSession
 
+from ...config import plugin_config
+from ...providers.support import ProviderError
+from ...rules import is_follow_up_message
 from ..chat.content import extract_dialogue_content, extract_follow_up
 from ..chat.reply import send_image_result, send_reaction
-from ..config import plugin_config
-from ..providers.support import ProviderError
-from ..rules import is_follow_up_message
 from .requirements import HD_SIZE, ImageRequirements
 from .service import ImageTask, format_image_failure, prepare_image, select_image_task
 
@@ -139,7 +139,7 @@ async def handle_draw(
                 return
             from pydantic_ai.messages import ModelRequest, UserPromptPart
 
-            from ..providers.model import user_prompt
+            from ...providers.model import user_prompt
 
             user_message = ModelRequest([UserPromptPart(user_prompt(prompt, references))])
             rounds.append(_DrawRound(current_requirements, user_message, image_input))

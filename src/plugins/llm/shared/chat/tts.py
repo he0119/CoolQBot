@@ -10,7 +10,7 @@ from time import perf_counter
 import httpx
 from nonebot.log import logger
 
-from ..config import plugin_config
+from ...config import plugin_config
 
 
 class TTSError(Exception):

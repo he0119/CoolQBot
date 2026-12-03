@@ -11,8 +11,8 @@ from nonebot_plugin_user import UserSession
 
 from src.utils.permission import SuperUserShortcutExtension
 
-from ...drawing.command import ImageOptions, draw_options, handle_draw
 from ...rules import NON_PRIVATE_RULE
+from ...shared.drawing.command import ImageOptions, draw_options, handle_draw
 
 __plugin_meta__ = PluginMetadata(
     name="大模型绘图",

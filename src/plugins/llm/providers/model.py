@@ -169,7 +169,7 @@ def _build_model(config: ModelConfig, client: httpx2.AsyncClient) -> Model:
 async def open_model(config: ModelConfig, *, session_affinity: str = "", drawing: bool = False) -> AsyncIterator[Model]:
     """同一轮对话中的模型和工具请求共用一个客户端。"""
     if config.provider == ProviderName.OPENAI_RESPONSES and not drawing:
-        from ..drawing.responses import prepare_responses_chat_model
+        from ..shared.drawing.responses import prepare_responses_chat_model
 
         config = prepare_responses_chat_model(config)
 

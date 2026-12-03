@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from math import gcd
 from typing import TYPE_CHECKING
 
-from ..providers.support import ProviderError
+from ...providers.support import ProviderError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

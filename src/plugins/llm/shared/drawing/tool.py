@@ -9,15 +9,15 @@ from typing import TYPE_CHECKING
 from nonebot.log import logger
 from pydantic_ai import RunContext, ToolReturn
 
-from ..providers.support import ProviderError
-from ..tools import ToolContext
+from ...providers.support import ProviderError
+from ...tools import ToolContext
 from .requirements import ImageRequirements
 from .service import select_image_task
 
 if TYPE_CHECKING:
     from pydantic_ai.messages import BinaryImage
 
-    from ..schemas import ImageResult
+    from ...schemas import ImageResult
 
 
 @dataclass(frozen=True)

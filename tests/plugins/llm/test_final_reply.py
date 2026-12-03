@@ -18,8 +18,8 @@ if TYPE_CHECKING:
 
 @pytest.fixture
 def make_handler(monkeypatch: pytest.MonkeyPatch):
-    from src.plugins.llm.chat import handler
     from src.plugins.llm.config import ModelConfig, plugin_config
+    from src.plugins.llm.shared.chat import handler
 
     config = ModelConfig(name="test-final-reply", base_url="https://example.com")
     monkeypatch.setattr(plugin_config, "models", [config])

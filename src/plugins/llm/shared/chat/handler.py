@@ -28,12 +28,12 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
-from ..config import ModelCapability, plugin_config
+from ...config import ModelCapability, plugin_config
+from ...providers.model import open_model, response_completion, user_prompt
+from ...providers.support import ProviderError
+from ...schemas import Completion, ImageResult
+from ...tools import IMAGE_TOOL_NAME, ToolContext, collect_tools
 from ..drawing.tool import ImageToolContext, ImageToolOptions, ImageToolTurn
-from ..providers.model import open_model, response_completion, user_prompt
-from ..providers.support import ProviderError
-from ..schemas import Completion, ImageResult
-from ..tools import IMAGE_TOOL_NAME, ToolContext, collect_tools
 from .content import extract_pdf_text
 
 if TYPE_CHECKING:

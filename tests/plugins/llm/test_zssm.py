@@ -33,7 +33,7 @@ async def zssm_model(app: App, mocker):
     from src.plugins.llm.data_source import set_available_model_names
 
     await set_available_model_names("QQClient_10000", ["test-model"])
-    mocker.patch("src.plugins.llm.chat.handler.perf_counter", side_effect=[10.0, 15.1])
+    mocker.patch("src.plugins.llm.shared.chat.handler.perf_counter", side_effect=[10.0, 15.1])
     reaction = mocker.patch("src.plugins.llm.plugins.zssm.send_reaction")
     return model, reaction
 
@@ -406,7 +406,7 @@ async def test_zssm_render_option_sends_markdown_image(
 ):
     """-r 将本次解释渲染成图片，并保持回复关系。"""
     rendered = b"\x89PNG\r\n\x1a\nrendered"
-    render_markdown = mocker.patch("src.plugins.llm.chat.reply.try_render_markdown", return_value=rendered)
+    render_markdown = mocker.patch("src.plugins.llm.shared.chat.reply.try_render_markdown", return_value=rendered)
     respx_mock.post("https://api.example.com/chat/completions").respond(
         200,
         json=make_chat_reply('{"output":"**图片解释**","keywords":[],"blocked":false}'),
@@ -476,7 +476,7 @@ async def test_zssm_logs_unexpected_failure_as_error(app: App, zssm_model, mocke
     error = RuntimeError("unexpected")
     handler = mocker.Mock(log_id="abcd1234")
     handler.ask = mocker.AsyncMock(side_effect=error)
-    mocker.patch("src.plugins.llm.chat.handler.LLMHandler", return_value=handler)
+    mocker.patch("src.plugins.llm.shared.chat.handler.LLMHandler", return_value=handler)
     zssm_logger = mocker.patch("src.plugins.llm.plugins.zssm.logger")
 
     async with app.test_matcher() as ctx:
@@ -757,7 +757,7 @@ async def test_zssm_selects_only_group_vision_for_fallback(
     vision_route = text_route = None
     if vision_allowed:
         await group_config.set_available_model_names("QQClient_10000", ["test-model", "vision"])
-        mocker.patch("src.plugins.llm.chat.handler.perf_counter", side_effect=[10.0, 11.0, 12.0, 16.0])
+        mocker.patch("src.plugins.llm.shared.chat.handler.perf_counter", side_effect=[10.0, 11.0, 12.0, 16.0])
         vision_route = respx_mock.post("https://vision.example.com/chat/completions").respond(
             200, json=make_chat_reply("蓝色方块", model="vision", usage=chat_usage(8, 6))
         )
@@ -844,8 +844,8 @@ def test_pdf_resource_text_extraction(app: App, mocker):
     """框架抓到的 PDF 按页数限制转成文本。"""
     from pydantic_ai.messages import BinaryContent
 
-    from src.plugins.llm.chat.content import extract_pdf_text
     from src.plugins.llm.config import plugin_config
+    from src.plugins.llm.shared.chat.content import extract_pdf_text
 
     mocker.patch.object(plugin_config, "web_fetch_max_pdf_pages", 1)
     with pymupdf.open() as document:

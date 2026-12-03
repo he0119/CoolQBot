@@ -5,12 +5,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:
-    from src.plugins.llm.drawing.requirements import ImageRequirements
+    from src.plugins.llm.shared.drawing.requirements import ImageRequirements
 
 
 @pytest.fixture
 def requirements_type() -> type[ImageRequirements]:
-    from src.plugins.llm.drawing.requirements import ImageRequirements
+    from src.plugins.llm.shared.drawing.requirements import ImageRequirements
 
     return ImageRequirements
 

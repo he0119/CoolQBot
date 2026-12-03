@@ -24,8 +24,8 @@ async def test_pending_turn_routes_commands_and_keeps_the_same_session(
     from pydantic_ai.messages import ModelRequest
 
     from src.plugins.llm.config import plugin_config
-    from src.plugins.llm.drawing import command as drawing
     from src.plugins.llm.plugins import chat, draw
+    from src.plugins.llm.shared.drawing import command as drawing
 
     waiting = asyncio.Queue()
 

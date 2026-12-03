@@ -34,7 +34,7 @@ async def test_image_only_group_can_draw(app: App, mocker, respx_mock: MockRoute
     mocker.patch.object(plugin_config, "models", [painter])
     mocker.patch.object(plugin_config, "base_url", "https://images.example.com/v1")
     mocker.patch.object(plugin_config, "api_key", "image-token")
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     await set_available_model_names(SESSION, [painter.name])
     route = respx_mock.post("https://images.example.com/v1/images/generations").mock(
@@ -79,7 +79,7 @@ async def test_draw_does_not_infer_output_from_quoted_caption(app: App, mocker, 
         image_output_formats={"png"},
     )
     mocker.patch.object(plugin_config, "models", [model])
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     await set_available_model_names(SESSION, [model.name])
     png = make_image("PNG")
@@ -143,7 +143,7 @@ async def test_explicit_gif_and_size_choose_capable_gateway(
         extra_body={"output_format": "png", "size": "8x8", "frames": 2, "frame_duration_ms": 100},
     )
     mocker.patch.object(plugin_config, "models", [text, still, animator])
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     await set_available_model_names(SESSION, ["chat", "still", "animator"])
     await set_image_model_name(SESSION, "still")
@@ -200,7 +200,7 @@ async def test_draw_understands_natural_output_requirements(
         image_sizes={pixels},
     )
     mocker.patch.object(plugin_config, "models", [model])
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     await set_available_model_names(SESSION, ["painter"])
     image = make_image(image_format.upper(), size=size, frames=2 if image_format == "gif" else 1)
@@ -258,7 +258,7 @@ async def test_draw_preserves_default_short_edge_for_aspect_ratio(
     )
     models = [painter] if selected_name == "painter" else [painter, alternative]
     mocker.patch.object(plugin_config, "models", models)
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     await set_available_model_names(SESSION, [model.name for model in models])
     await set_image_model_name(SESSION, "painter")
@@ -358,9 +358,9 @@ async def test_bad_output_does_not_retry_and_records_returned_usage(
     error,
 ):
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.drawing.providers import ImageResponseError
-    from src.plugins.llm.drawing.requirements import ImageRequirements
-    from src.plugins.llm.drawing.service import format_image_failure, prepare_image
+    from src.plugins.llm.shared.drawing.providers import ImageResponseError
+    from src.plugins.llm.shared.drawing.requirements import ImageRequirements
+    from src.plugins.llm.shared.drawing.service import format_image_failure, prepare_image
 
     model = ModelConfig(
         name="painter",
@@ -370,7 +370,7 @@ async def test_bad_output_does_not_retry_and_records_returned_usage(
         image_sizes={"16x12"},
     )
     route = respx_mock.post("https://image.example.com/v1/images/generations").mock(return_value=image_response(image))
-    log = mocker.patch("src.plugins.llm.drawing.service.logger.info")
+    log = mocker.patch("src.plugins.llm.shared.drawing.service.logger.info")
     task = prepare_image(model, ImageRequirements.from_options(requested_format, requested_size))
     with pytest.raises(ImageResponseError, match=error) as caught:
         await task.run("画猫", session_affinity="session")
@@ -400,7 +400,7 @@ async def test_draw_context_sends_local_image_and_allows_size_change_and_rollbac
     mocker.patch.object(plugin_config, "models", [still, response_model])
     await set_available_model_names(SESSION, ["still", "context-painter"])
     await set_image_model_name(SESSION, "still")
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     mocker.patch.object(UniMessage, "send", autospec=True)
     first_item = responses_image(base64.b64encode(make_image("PNG", size=(1024, 1024))).decode())
     second_item = {
@@ -461,8 +461,8 @@ async def test_draw_continues_after_bad_attachment_and_failed_request(app: App, 
         capabilities={"image_generation"},
     )
     mocker.patch.object(plugin_config, "models", [model])
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
-    mocker.patch("src.plugins.llm.chat.content.image_fetch", return_value=None)
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.chat.content.image_fetch", return_value=None)
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     await set_available_model_names(SESSION, [model.name])
     image_item = responses_image(base64.b64encode(PNG).decode())
@@ -517,8 +517,8 @@ async def test_chat_can_read_attachment_with_generate_only_image_model(app: App,
     image = ModelConfig(name="painter", provider="openai_images", base_url="https://gateway.example.com/v1")
     mocker.patch.object(plugin_config, "models", [text, image])
     await set_available_model_names(SESSION, [text.name, image.name])
-    get_images = mocker.patch("src.plugins.llm.chat.content.image_fetch", return_value=PNG)
-    select_image = mocker.patch("src.plugins.llm.drawing.service.get_image_model_candidates")
+    get_images = mocker.patch("src.plugins.llm.shared.chat.content.image_fetch", return_value=PNG)
+    select_image = mocker.patch("src.plugins.llm.shared.drawing.service.get_image_model_candidates")
     mocker.patch("src.plugins.llm.plugins.chat.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     chat = respx_mock.post("https://chat.example.com/v1/chat/completions").mock(
@@ -619,7 +619,7 @@ async def test_hd_requests_and_verifies_fixed_pixels(app: App, mocker, respx_moc
         extra_body={"output_format": "png", "quality": "high"},
     )
     mocker.patch.object(plugin_config, "models", [model])
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     await set_available_model_names(SESSION, ["painter"])
     png = make_image("PNG", size=(2880, 2880))
@@ -699,7 +699,7 @@ async def test_official_image_dimensions_send_the_calibrated_request(
         image_sizes_by_format=sizes_by_format,
     )
     mocker.patch.object(plugin_config, "models", [model])
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     await set_available_model_names(SESSION, [model.name])
     image = make_image(output_format.upper(), size=size, frames=2 if output_format == "gif" else 1)
@@ -759,7 +759,7 @@ async def test_official_gif_presets_do_not_limit_explicit_sizes(
         extra_body={"size": "auto", "frame_count": 2, "frame_duration_ms": 500},
     )
     mocker.patch.object(plugin_config, "models", [model])
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     await set_available_model_names(SESSION, [model.name])
     gif = make_image("GIF", size=returned, frames=2) if returned else None
     if gif:
@@ -831,7 +831,7 @@ async def test_official_gif_hd_and_frame_count_are_independent(
         extra_body={"size": "auto", "output_format": "png"},
     )
     mocker.patch.object(plugin_config, "models", [model])
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     await set_available_model_names(SESSION, [model.name])
     route = None
     if response_size:
@@ -929,11 +929,11 @@ async def test_official_draw_edits_a_replied_image(app: App, mocker, respx_mock:
         extra_body={"quality": "low", "n": 1},
     )
     mocker.patch.object(plugin_config, "models", [model])
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     reference = make_image("JPEG")
     output = make_image("PNG", size=(1024, 1024))
-    mocker.patch("src.plugins.llm.chat.content.image_fetch", return_value=reference)
+    mocker.patch("src.plugins.llm.shared.chat.content.image_fetch", return_value=reference)
     await set_available_model_names(SESSION, [model.name])
     edit = respx_mock.post("https://api.openai.com/v1/images/edits").mock(return_value=image_response(output))
     generate = respx_mock.post("https://api.openai.com/v1/images/generations").mock(return_value=image_response(output))
@@ -991,7 +991,7 @@ async def test_draw_delivers_image_without_usage_and_allows_continuation(app: Ap
         capabilities={"image_generation"},
     )
     mocker.patch.object(plugin_config, "models", [model])
-    mocker.patch("src.plugins.llm.drawing.command.send_reaction")
+    mocker.patch("src.plugins.llm.shared.drawing.command.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     wait = mocker.patch("nonebot_plugin_waiter.prompt")
     await set_available_model_names(SESSION, ["painter"])

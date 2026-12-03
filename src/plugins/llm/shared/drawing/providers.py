@@ -5,9 +5,9 @@ from __future__ import annotations
 import base64
 from typing import TYPE_CHECKING, Any
 
-from ..config import IMAGE_GENERATION_PROVIDERS, ModelCapability, ProviderName
-from ..providers.support import USER_AGENT, ImageResponseError, ProviderError, http_error_message
-from ..schemas import image_from_bytes
+from ...config import IMAGE_GENERATION_PROVIDERS, ModelCapability, ProviderName
+from ...providers.support import USER_AGENT, ImageResponseError, ProviderError, http_error_message
+from ...schemas import image_from_bytes
 from .openai_limits import (
     is_official_endpoint,
     supports_official_gif,
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     import httpx2
     from pydantic_ai.messages import BinaryImage, ModelMessage
 
-    from ..config import ModelConfig
+    from ...config import ModelConfig
 
 __all__ = [
     "GeneratedImages",

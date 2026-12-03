@@ -33,7 +33,7 @@ def model_env(mocker):
     mocker.patch.object(plugin_config, "models", [config])
     mocker.patch("src.plugins.llm.plugins.chat.get_available_model_names", return_value=["test-model"])
     mocker.patch("src.plugins.llm.plugins.chat.get_model_name", return_value="test-model")
-    mocker.patch("src.plugins.llm.chat.handler.perf_counter", side_effect=[10.0, 15.1])
+    mocker.patch("src.plugins.llm.shared.chat.handler.perf_counter", side_effect=[10.0, 15.1])
     mocker.patch("src.plugins.llm.plugins.chat.send_reaction")
     return config
 

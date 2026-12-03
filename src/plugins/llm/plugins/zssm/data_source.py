@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING, cast
 from nonebot.log import logger
 from nonebot_plugin_alconna import image_fetch
 
-from ...chat.content import extract_pdf_text
-from ...chat.reply import split_content
 from ...config import plugin_config
 from ...schemas import image_from_bytes
+from ...shared.chat.content import extract_pdf_text
+from ...shared.chat.reply import split_content
 from ...tools import configured_web_fetch_tool
 
 if TYPE_CHECKING:
@@ -160,7 +160,7 @@ async def fetch_images(
 async def describe_images(model_name: str, images: list[BinaryImage]) -> tuple[str, Completion]:
     """让已经选定的视觉模型描述读到的图片。"""
     logger.info("调用视觉模型 {} 描述 {} 张图片", model_name, len(images))
-    from ...chat.handler import LLMHandler
+    from ...shared.chat.handler import LLMHandler
 
     handler = LLMHandler(
         model_name,

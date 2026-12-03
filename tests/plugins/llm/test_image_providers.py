@@ -52,9 +52,9 @@ def make_png(size: tuple[int, int]) -> bytes:
 )
 async def test_declared_auto_size_uses_gateway_and_verifies_the_ratio(app, respx_mock, provider, size, accepted):
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.drawing.providers import ImageResponseError
-    from src.plugins.llm.drawing.requirements import ImageRequirements
-    from src.plugins.llm.drawing.service import prepare_image
+    from src.plugins.llm.shared.drawing.providers import ImageResponseError
+    from src.plugins.llm.shared.drawing.requirements import ImageRequirements
+    from src.plugins.llm.shared.drawing.service import prepare_image
 
     is_images = provider == "openai_images"
     png = make_png(size)
@@ -93,7 +93,7 @@ async def test_declared_auto_size_uses_gateway_and_verifies_the_ratio(app, respx
 @pytest.mark.parametrize("provider", ["openai_images", "openai_responses"])
 def test_gateway_requires_declaration_for_explicit_auto_size(app, provider):
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.drawing.providers import ImageRequestOptions, image_options_error
+    from src.plugins.llm.shared.drawing.providers import ImageRequestOptions, image_options_error
 
     model = ModelConfig(name="painter", provider=provider, base_url=GATEWAY_URL, capabilities={"image_generation"})
     assert not image_options_error(model, ImageRequestOptions())
@@ -112,8 +112,8 @@ def test_gateway_requires_declaration_for_explicit_auto_size(app, provider):
 )
 def test_chooses_a_usable_size_when_the_prompt_omits_dimensions(app, default, global_sizes, format_sizes, selected):
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.drawing.requirements import ImageRequirements
-    from src.plugins.llm.drawing.service import prepare_image
+    from src.plugins.llm.shared.drawing.requirements import ImageRequirements
+    from src.plugins.llm.shared.drawing.service import prepare_image
 
     model = ModelConfig(
         name="painter",
@@ -141,9 +141,9 @@ def test_ratio_selects_the_closest_declared_legal_size(
     app, base_url, default, ratio, global_sizes, format_sizes, selected
 ):
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.drawing.requirements import ImageRequirements
-    from src.plugins.llm.drawing.service import prepare_image
     from src.plugins.llm.providers.support import ProviderError
+    from src.plugins.llm.shared.drawing.requirements import ImageRequirements
+    from src.plugins.llm.shared.drawing.service import prepare_image
 
     model = ModelConfig(
         name="painter",
@@ -172,8 +172,8 @@ def test_ratio_selects_the_closest_declared_legal_size(
 )
 def test_official_ratio_fits_within_the_requested_formats_limits(app, default, description, selected):
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.drawing.requirements import ImageRequirements
-    from src.plugins.llm.drawing.service import prepare_image
+    from src.plugins.llm.shared.drawing.requirements import ImageRequirements
+    from src.plugins.llm.shared.drawing.service import prepare_image
 
     model = ModelConfig(
         name="painter",
@@ -190,13 +190,13 @@ def test_official_ratio_fits_within_the_requested_formats_limits(app, default, d
 @pytest.mark.parametrize("model_id", ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare-2026-09-08"])
 async def test_official_static_model_edits_references(app, respx_mock, model_id):
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing.providers import (
+    from src.plugins.llm.schemas import image_from_bytes
+    from src.plugins.llm.shared.drawing.providers import (
         ImageRequestOptions,
         generate_images,
         get_image_capabilities,
         image_options_error,
     )
-    from src.plugins.llm.schemas import image_from_bytes
 
     extra_body = {
         "size": "1024x1024",
@@ -276,8 +276,8 @@ async def test_official_static_model_edits_references(app, respx_mock, model_id)
 )
 async def test_official_gif_rejects_invalid_configured_defaults(app, respx_mock, extra, error):
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing.providers import ImageRequestOptions, generate_images, image_options_error
     from src.plugins.llm.providers.support import ProviderError
+    from src.plugins.llm.shared.drawing.providers import ImageRequestOptions, generate_images, image_options_error
 
     model = ModelConfig(
         name="animation",
@@ -295,7 +295,7 @@ async def test_official_gif_rejects_invalid_configured_defaults(app, respx_mock,
 
 async def test_official_gif_overrides_only_requested_fields(app, respx_mock):
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing.providers import ImageRequestOptions, generate_images, get_image_capabilities
+    from src.plugins.llm.shared.drawing.providers import ImageRequestOptions, generate_images, get_image_capabilities
 
     extra_body = {
         "size": "320x320",
@@ -336,14 +336,14 @@ async def test_official_gif_overrides_only_requested_fields(app, respx_mock):
 
 async def test_gateway_keeps_declared_gif_and_private_fields(app, respx_mock):
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing.providers import (
+    from src.plugins.llm.providers.support import ProviderError
+    from src.plugins.llm.schemas import image_from_bytes
+    from src.plugins.llm.shared.drawing.providers import (
         ImageRequestOptions,
         generate_images,
         get_image_capabilities,
         image_options_error,
     )
-    from src.plugins.llm.providers.support import ProviderError
-    from src.plugins.llm.schemas import image_from_bytes
 
     extra_body = {"size": "auto", "frame_count": 5, "vendor_settings": {"fast": True}}
     model = ModelConfig(
@@ -384,7 +384,7 @@ async def test_gateway_keeps_declared_gif_and_private_fields(app, respx_mock):
 @pytest.mark.parametrize("reported", [False, True])
 async def test_images_keeps_precise_size_quality_and_reported_usage(app, respx_mock, reported):
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing.providers import ImageRequestOptions, generate_images
+    from src.plugins.llm.shared.drawing.providers import ImageRequestOptions, generate_images
 
     model = ModelConfig(
         name="painter",
@@ -417,7 +417,7 @@ async def test_images_keeps_precise_size_quality_and_reported_usage(app, respx_m
 
 async def test_images_uses_the_actual_image_format(app, respx_mock):
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing.providers import generate_images
+    from src.plugins.llm.shared.drawing.providers import generate_images
 
     model = ModelConfig(name="painter", model="gpt-image-2", provider=ProviderName.OPENAI_IMAGES, base_url=OFFICIAL_URL)
     route = respx_mock.post(f"{OFFICIAL_URL}/images/generations").respond(
@@ -433,8 +433,8 @@ async def test_images_uses_the_actual_image_format(app, respx_mock):
 @pytest.mark.parametrize("api_key", ["", "configured-key"])
 async def test_images_keeps_configured_request_and_zero_usage(app, respx_mock, mocker, monkeypatch, api_key):
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing.providers import generate_images
     from src.plugins.llm.providers.support import USER_AGENT
+    from src.plugins.llm.shared.drawing.providers import generate_images
 
     monkeypatch.setenv("OPENAI_API_KEY", "environment-key")
     monkeypatch.setenv("OPENAI_ORG_ID", "environment-org")
@@ -491,8 +491,8 @@ async def test_images_keeps_configured_request_and_zero_usage(app, respx_mock, m
 )
 async def test_images_preserves_service_errors_without_retrying(app, respx_mock, status, body, message):
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing.providers import generate_images
     from src.plugins.llm.providers.support import ProviderError
+    from src.plugins.llm.shared.drawing.providers import generate_images
 
     model = ModelConfig(name="painter", provider=ProviderName.OPENAI_IMAGES, base_url=GATEWAY_URL)
     route = respx_mock.post(f"{GATEWAY_URL}/images/generations").mock(return_value=httpx.Response(status, **body))
@@ -507,7 +507,7 @@ async def test_images_preserves_service_errors_without_retrying(app, respx_mock,
 @pytest.mark.parametrize("usage", [None, images_usage(0, 0), images_usage(3, 5)])
 async def test_images_keeps_usage_when_rejecting_empty_image_response(app, respx_mock, usage):
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing.providers import ImageResponseError, generate_images
+    from src.plugins.llm.shared.drawing.providers import ImageResponseError, generate_images
 
     model = ModelConfig(name="painter", provider=ProviderName.OPENAI_IMAGES, base_url=GATEWAY_URL)
     route = respx_mock.post(f"{GATEWAY_URL}/images/generations").respond(
@@ -532,7 +532,7 @@ async def test_images_rejects_invalid_base64_and_keeps_usage(app, respx_mock):
     from pydantic_ai.usage import RequestUsage
 
     from src.plugins.llm.config import ModelConfig, ProviderName
-    from src.plugins.llm.drawing.providers import ImageResponseError, generate_images
+    from src.plugins.llm.shared.drawing.providers import ImageResponseError, generate_images
 
     model = ModelConfig(name="painter", model="gpt-image-2", provider=ProviderName.OPENAI_IMAGES, base_url=OFFICIAL_URL)
     encoded = f"{ENCODED_PNG[:4]}!{ENCODED_PNG[4:]}"
@@ -561,8 +561,8 @@ async def test_responses_drawing_builds_native_image_tool_and_preserves_usage(
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.drawing.providers import ImageRequestOptions, generate_images, get_image_capabilities
     from src.plugins.llm.schemas import image_from_bytes
+    from src.plugins.llm.shared.drawing.providers import ImageRequestOptions, generate_images, get_image_capabilities
 
     image_options = {
         "model": "gpt-image-2.5-sunburst",
@@ -659,8 +659,8 @@ async def test_responses_drawing_builds_native_image_tool_and_preserves_usage(
 )
 async def test_responses_preserves_official_image_options_missing_from_the_native_tool(app, respx_mock, options):
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.drawing.providers import generate_images
     from src.plugins.llm.schemas import image_from_bytes
+    from src.plugins.llm.shared.drawing.providers import generate_images
 
     image_tool = {**IMAGE_TOOL, "model": "gpt-image-2.5-sunburst", "action": "edit", **options}
     model = ModelConfig(
@@ -704,8 +704,8 @@ async def test_prepare_chat_model_removes_only_image_settings(
     from pydantic_ai.models import ModelRequestParameters
 
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.drawing.responses import prepare_responses_chat_model
     from src.plugins.llm.providers.model import open_model
+    from src.plugins.llm.shared.drawing.responses import prepare_responses_chat_model
 
     model = ModelConfig(
         name="assistant",
@@ -741,7 +741,7 @@ async def test_prepare_chat_model_removes_only_image_settings(
 @pytest.mark.parametrize("output", [[], [responses_image(base64.b64encode(b"not an image").decode())]])
 async def test_responses_preserves_reported_usage_for_undeliverable_images(app, respx_mock, output):
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.drawing.providers import ImageResponseError, generate_images
+    from src.plugins.llm.shared.drawing.providers import ImageResponseError, generate_images
 
     model = ModelConfig(
         name="assistant", provider="openai_responses", base_url=GATEWAY_URL, capabilities={"image_generation"}
@@ -763,7 +763,7 @@ async def test_responses_streamed_drawing_keeps_final_image_and_usage(app, respx
     from pydantic_ai.messages import ModelRequest
 
     from src.plugins.llm.config import ModelConfig
-    from src.plugins.llm.drawing.providers import ImageResponseError, generate_images
+    from src.plugins.llm.shared.drawing.providers import ImageResponseError, generate_images
 
     model = ModelConfig(
         name="assistant",
