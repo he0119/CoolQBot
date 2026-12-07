@@ -794,7 +794,7 @@ requires-dist = [
     { name = "nb-cli", specifier = ">=1.7.4" },
     { name = "nonebot-adapter-discord", specifier = ">=1.1.11" },
     { name = "nonebot-adapter-dodo", specifier = ">=0.2.1" },
-    { name = "nonebot-adapter-feishu", specifier = ">=2.8.0" },
+    { name = "nonebot-adapter-feishu", specifier = ">=3.1.0" },
     { name = "nonebot-adapter-kaiheila", specifier = ">=0.3.4" },
     { name = "nonebot-adapter-onebot", specifier = ">=2.4.6" },
     { name = "nonebot-adapter-qq", specifier = ">=1.7.4" },
