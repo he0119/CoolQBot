@@ -7,11 +7,10 @@ import contextlib
 import json
 
 import pytest
-import respx
+from httpx2_respx import MockRouter
 from nonebot import get_adapter
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message
 from nonebug import App
-from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11
 from tests.plugins.llm.provider_fakes import make_chat_reply
@@ -62,7 +61,7 @@ def _mock_completion(respx_mock: MockRouter):
     return respx_mock.post("https://api.example.com/chat/completions").respond(200, json=make_chat_reply("你好呀"))
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_superuser_registers_shortcut_from_recent_command(
     app: App,
     respx_mock: MockRouter,
@@ -93,7 +92,7 @@ async def test_superuser_registers_shortcut_from_recent_command(
     assert payload["messages"][-1]["content"] == "你好"
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_normal_user_cannot_use_shortcut_option(
     app: App,
     respx_mock: MockRouter,

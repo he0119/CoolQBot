@@ -11,7 +11,6 @@ from pathlib import Path
 from textwrap import dedent
 from typing import TYPE_CHECKING
 
-import httpx
 import httpx2
 import pytest
 from pydantic_ai import Agent
@@ -41,11 +40,11 @@ from tests.plugins.llm.provider_fakes import (
 )
 
 if TYPE_CHECKING:
+    from httpx2_respx import MockRouter
     from nonebug import App
     from pydantic_ai import RunContext
     from pydantic_ai.models import ModelRequestContext
     from pytest_mock import MockerFixture
-    from respx import MockRouter
 
 
 def test_plugin_startup_defers_model_packages():
@@ -153,7 +152,7 @@ async def test_agent_model_round_trip(app: App, respx_mock: MockRouter, mocker: 
             [{"type": "text", "text": "成都晴"}], usage={"input_tokens": 3, "output_tokens": 2}
         )
     route = respx_mock.post(f"https://api.example.com{path}").mock(
-        side_effect=[httpx.Response(200, json=first), httpx.Response(200, json=final)]
+        side_effect=[httpx2.Response(200, json=first), httpx2.Response(200, json=final)]
     )
     config = make_config(protocol, model=model_name, extra_body=extra, max_tokens=150)
     create_client = mocker.spy(httpx2.AsyncClient, "__init__")
@@ -233,18 +232,18 @@ async def test_agent_retrieves_openai_background_response(app: App, respx_mock: 
     first = (
         responses_stream(responses_created(**background), *responses_text_events("成都", done=False))
         if stream
-        else httpx.Response(200, json=make_responses_reply(status="queued", background=True, store=True))
+        else httpx2.Response(200, json=make_responses_reply(status="queued", background=True, store=True))
     )
     create = respx_mock.post(url).mock(return_value=first)
     retrieve = respx_mock.get(f"{url}/resp_test").mock(
         side_effect=[
-            httpx.Response(
+            httpx2.Response(
                 200,
                 json=make_responses_reply(
                     [responses_text("成都", status="in_progress")], status="in_progress", background=True, store=True
                 ),
             ),
-            httpx.Response(
+            httpx2.Response(
                 200,
                 json=make_responses_reply(
                     [responses_text("成都晴")], usage=responses_usage(3, 2), background=True, store=True
@@ -304,11 +303,11 @@ async def test_agent_cancels_openai_background_response(app: App, respx_mock: Mo
 async def test_agent_resumes_anthropic_paused_turn(app: App, respx_mock: MockRouter, stream: bool):
     from src.plugins.llm.providers.model import open_model
 
-    def reply(message_id: str, text: str, stop_reason: str, input_tokens: int) -> httpx.Response:
+    def reply(message_id: str, text: str, stop_reason: str, input_tokens: int) -> httpx2.Response:
         content = {"type": "text", "text": text}
         if not stream:
             body = make_anthropic_reply([content], stop_reason=stop_reason, usage={"input_tokens": input_tokens})
-            return httpx.Response(200, json={**body, "id": message_id})
+            return httpx2.Response(200, json={**body, "id": message_id})
         start = make_anthropic_reply([], stop_reason=None, usage={"input_tokens": input_tokens, "output_tokens": 0})
         return anthropic_stream(
             ("message_start", {"message": {**start, "id": message_id}}),
@@ -422,8 +421,8 @@ async def test_responses_invalid_tool_args_are_rejected_by_agent(app: App, respx
 
     route = respx_mock.post("https://api.example.com/responses").mock(
         side_effect=[
-            httpx.Response(200, json=make_responses_reply([responses_function_call(arguments)])),
-            httpx.Response(200, json=make_responses_reply([responses_text("参数有误")])),
+            httpx2.Response(200, json=make_responses_reply([responses_function_call(arguments)])),
+            httpx2.Response(200, json=make_responses_reply([responses_text("参数有误")])),
         ]
     )
     cities = []

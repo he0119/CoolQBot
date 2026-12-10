@@ -3,7 +3,7 @@
 import base64
 from io import BytesIO
 
-import httpx
+import httpx2
 from PIL import Image as PILImage
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
@@ -33,8 +33,8 @@ def make_image(output_format: str, *, frames: int = 1, size: tuple[int, int] = (
     return file.getvalue()
 
 
-def image_response(image: bytes) -> httpx.Response:
-    return httpx.Response(200, json=make_images_reply(image, usage=images_usage(7, 0)))
+def image_response(image: bytes) -> httpx2.Response:
+    return httpx2.Response(200, json=make_images_reply(image, usage=images_usage(7, 0)))
 
 
 def make_attachment(image_format: str = "PNG") -> bytes:

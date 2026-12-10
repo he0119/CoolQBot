@@ -3,12 +3,12 @@
 import base64
 import json
 
-import httpx
+import httpx2
 import pytest
+from httpx2_respx import MockRouter
 from nonebot import get_adapter
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message
 from nonebug import App
-from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11
 from tests.plugins.llm.image_fakes import (
@@ -380,7 +380,7 @@ async def test_draw_context_sends_local_image_and_allows_size_change_and_rollbac
     }
     route = respx_mock.post("https://painter.example.com/v1/responses").mock(
         side_effect=[
-            httpx.Response(200, json=make_responses_reply([item], model=response_model.model))
+            httpx2.Response(200, json=make_responses_reply([item], model=response_model.model))
             for item in (first_item, second_item, {**first_item, "id": "ig_3"})
         ],
     )
@@ -438,9 +438,9 @@ async def test_draw_continues_after_bad_attachment_and_failed_request(app: App, 
     image_item = responses_image(base64.b64encode(PNG).decode())
     route = respx_mock.post("https://image.example.com/v1/responses").mock(
         side_effect=[
-            httpx.Response(200, json=make_responses_reply([image_item], model=model.model)),
-            httpx.Response(400, json={"error": {"message": "本轮绘图失败"}}),
-            httpx.Response(200, json=make_responses_reply([{**image_item, "id": "ig_2"}], model=model.model)),
+            httpx2.Response(200, json=make_responses_reply([image_item], model=model.model)),
+            httpx2.Response(400, json={"error": {"message": "本轮绘图失败"}}),
+            httpx2.Response(200, json=make_responses_reply([{**image_item, "id": "ig_2"}], model=model.model)),
         ]
     )
 
@@ -636,7 +636,7 @@ async def test_official_gif_presets_do_not_limit_explicit_sizes(
     gif = make_image("GIF", size=returned, frames=2) if returned else None
     if gif:
         send = mocker.patch.object(UniMessage, "send", autospec=True)
-    reply = image_response(gif) if gif else httpx.Response(400, json=openai_image_error(expected_error))
+    reply = image_response(gif) if gif else httpx2.Response(400, json=openai_image_error(expected_error))
     route = respx_mock.post("https://api.openai.com/v1/images/generations").mock(return_value=reply)
 
     async with app.test_matcher() as ctx:
@@ -868,7 +868,7 @@ async def test_draw_delivers_image_without_usage_and_allows_continuation(app: Ap
     wait = mocker.patch("nonebot_plugin_waiter.prompt")
     await set_available_model_names(SESSION, ["painter"])
     route = respx_mock.post("https://image.example.com/v1/responses").mock(
-        return_value=httpx.Response(
+        return_value=httpx2.Response(
             200,
             json=make_responses_reply([responses_image(base64.b64encode(PNG).decode())], model=model.model),
         )

@@ -4,12 +4,11 @@ import asyncio
 import json
 from uuid import UUID
 
-import httpx
+import httpx2
 import pytest
-import respx
+from httpx2_respx import MockRouter
 from nonebug import App
 from pydantic_ai import Tool
-from respx import MockRouter
 
 from tests.plugins.llm.provider_fakes import (
     chat_chunk,
@@ -84,7 +83,7 @@ async def test_request_wait_notice_repeats_until_final_completion(
     second_notice_cancelled = asyncio.Event()
     notices: list[tuple[int, int, int]] = []
 
-    async def first_reply(request: httpx.Request) -> httpx.Response:
+    async def first_reply(request: httpx2.Request) -> httpx2.Response:
         assert json.loads(request.content)["stream"] is True
         await first_notice_sent.wait()
         return sse_response(
@@ -112,7 +111,7 @@ async def test_request_wait_notice_repeats_until_final_completion(
             "data: [DONE]\n\n",
         )
 
-    async def second_reply(request: httpx.Request) -> httpx.Response:
+    async def second_reply(request: httpx2.Request) -> httpx2.Response:
         assert json.loads(request.content)["stream"] is True
         second_request_started.set()
         await second_notice_sent.wait()
@@ -189,9 +188,9 @@ async def test_request_wait_notice_is_cancelled_when_initial_request_fails(
         finally:
             notice_cancelled.set()
 
-    async def fail_request(_request: httpx.Request) -> httpx.Response:
+    async def fail_request(_request: httpx2.Request) -> httpx2.Response:
         await notice_started.wait()
-        return httpx.Response(502, json={"error": {"message": "请求失败"}})
+        return httpx2.Response(502, json={"error": {"message": "请求失败"}})
 
     mocker.patch.object(plugin_config, "request_notice_delay", 0)
     route = respx_mock.post("https://api.example.com/chat/completions").mock(side_effect=fail_request)
@@ -360,7 +359,7 @@ async def test_request_limit_retains_usable_reply_or_completed_results(
 
     final_reply = {
         "tool_calls": chat_wire_reply(content="查到了，天气晴朗。", tools=("get_weather",), call_id_prefix="late_call"),
-        "http_error": httpx.Response(502, json={"error": {"message": "收尾请求失败"}}),
+        "http_error": httpx2.Response(502, json={"error": {"message": "收尾请求失败"}}),
         "empty": chat_wire_reply(content=""),
     }[final_kind]
     mocker.patch.object(plugin_config, "max_requests", 2)
@@ -470,7 +469,7 @@ async def test_images_require_declared_vision_capability(app: App, mock_models):
         await handler.ask("解释图片", [image])
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_declared_vision_model_uses_single_request(app: App, respx_mock: MockRouter, mock_models):
     """声明 vision 的模型直接接收图片，不经过额外模型调用。"""
     from src.plugins.llm.schemas import image_from_bytes

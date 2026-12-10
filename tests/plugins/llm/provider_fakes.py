@@ -5,15 +5,15 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-import httpx
+import httpx2
 from pydantic_ai.messages import ModelRequest, SystemPromptPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
 
 if TYPE_CHECKING:
+    from httpx2_respx import MockRouter
     from pydantic_ai.messages import ModelMessage, ModelResponse
     from pydantic_ai.settings import ModelSettings
-    from respx import MockRouter
 
     from src.plugins.llm.config import ModelConfig
 
@@ -191,10 +191,10 @@ def mock_chat_reply(respx_mock: MockRouter, provider_name: str, *, base_url: str
             path, payload = "/v1/messages", make_anthropic_reply([{"type": "text", "text": "好"}])
         case _:
             raise AssertionError(f"未知测试协议 {provider_name}")
-    return respx_mock.post(f"{base_url.rstrip('/')}{path}").mock(return_value=httpx.Response(200, json=payload))
+    return respx_mock.post(f"{base_url.rstrip('/')}{path}").mock(return_value=httpx2.Response(200, json=payload))
 
 
-class SSEByteStream(httpx.AsyncByteStream):
+class SSEByteStream(httpx2.AsyncByteStream):
     def __init__(self, chunks: tuple[str, ...]):
         self._chunks = chunks
 
@@ -203,8 +203,8 @@ class SSEByteStream(httpx.AsyncByteStream):
             yield chunk.encode("utf-8")
 
 
-def sse_response(*chunks: str) -> httpx.Response:
-    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=SSEByteStream(chunks))
+def sse_response(*chunks: str) -> httpx2.Response:
+    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=SSEByteStream(chunks))
 
 
 def sse_event(data: dict, *, event: str | None = None) -> str:
@@ -212,7 +212,7 @@ def sse_event(data: dict, *, event: str | None = None) -> str:
     return f"{prefix}data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def responses_stream(*events: tuple[str, dict]) -> httpx.Response:
+def responses_stream(*events: tuple[str, dict]) -> httpx2.Response:
     return sse_response(
         *(
             sse_event({"type": event, "sequence_number": index, **data}, event=event)
@@ -253,7 +253,7 @@ def responses_text_events(
     return events
 
 
-def anthropic_stream(*events: tuple[str, dict]) -> httpx.Response:
+def anthropic_stream(*events: tuple[str, dict]) -> httpx2.Response:
     return sse_response(*(sse_event({"type": event, **fields}, event=event) for event, fields in events))
 
 
@@ -284,7 +284,7 @@ def chat_wire_reply(
     call_id_prefix: str = "call",
     model: str = "test-model",
     usage: dict[str, int] | None = None,
-) -> httpx.Response:
+) -> httpx2.Response:
     fields = {}
     if tools:
         tool_arguments = tool_arguments or {}
@@ -296,7 +296,7 @@ def chat_wire_reply(
             }
             for index, name in enumerate(tools)
         ]
-    return httpx.Response(
+    return httpx2.Response(
         200,
         json=make_chat_reply(
             content, model=model, finish_reason="tool_calls" if tools else "stop", usage=usage, **fields
