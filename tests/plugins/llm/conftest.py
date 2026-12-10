@@ -5,20 +5,15 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from itertools import count
 from typing import TYPE_CHECKING
 
-import httpx
-import httpx2
 import pytest
-from respx.mocks import HTTPCoreMocker
-from respx.models import AllMockedAssertionError, PassThrough
 from sqlalchemy import delete
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
-
+    from httpx2_respx import MockRouter
     from nonebug import App
     from pydantic_ai import Tool
     from pydantic_ai.models.function import FunctionDef
@@ -26,65 +21,9 @@ if TYPE_CHECKING:
     from src.plugins.llm.schemas import Completion
 
 
-@contextmanager
-def _map_transport_errors() -> Iterator[None]:
-    try:
-        yield
-    except httpx.TransportError as error:
-        error_type = getattr(httpx2, type(error).__name__, httpx2.TransportError)
-        raise error_type(str(error)) from error
-
-
-class _RespxResponseStream(httpx2.AsyncByteStream):
-    def __init__(self, stream: httpx.AsyncByteStream | httpx.SyncByteStream):
-        self._stream = stream
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        with _map_transport_errors():
-            if isinstance(self._stream, httpx.AsyncByteStream):
-                async for chunk in self._stream:
-                    yield chunk
-            else:
-                for chunk in self._stream:
-                    yield chunk
-
-    async def aclose(self) -> None:
-        with _map_transport_errors():
-            if isinstance(self._stream, httpx.AsyncByteStream):
-                await self._stream.aclose()
-            else:
-                self._stream.close()
-
-
 @pytest.fixture(autouse=True)
-def bridge_httpx2_respx(monkeypatch: pytest.MonkeyPatch):
-    """让新版模型客户端使用 respx 模拟路由，同时保留 HTTPX 原有的拦截。"""
-
-    async def handle_async_request(_transport: httpx2.AsyncHTTPTransport, request: httpx2.Request) -> httpx2.Response:
-        mock_request = httpx.Request(
-            request.method,
-            str(request.url),
-            headers=request.headers.raw,
-            content=await request.aread(),
-            extensions=request.extensions,
-        )
-        # respx 的装饰器和 fixture 都在发送请求时使用当前注册的路由。
-        try:
-            with _map_transport_errors():
-                response = await HTTPCoreMocker.async_handler(mock_request)
-        except (AllMockedAssertionError, PassThrough) as error:
-            pytest.fail(str(error))
-        if response is None:
-            pytest.fail(f"RESPX: {mock_request!r} not mocked!")
-
-        return httpx2.Response(
-            response.status_code,
-            headers=response.headers.raw,
-            stream=_RespxResponseStream(response.stream),
-            extensions=response.extensions,
-        )
-
-    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", handle_async_request)
+def mock_httpx2_requests(respx_mock: MockRouter):
+    """只依赖 respx_mock：本目录的每个测试都在 respx_mock 下运行，和原来的桥接一样，httpx2 请求不会发到真实网络，没有路由匹配的请求直接让测试失败。"""
 
 
 @pytest.fixture

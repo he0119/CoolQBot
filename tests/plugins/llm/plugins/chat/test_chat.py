@@ -5,14 +5,13 @@ from typing import Any
 from unittest.mock import call
 from uuid import UUID
 
-import httpx
+import httpx2
 import pytest
-import respx
+from httpx2_respx import MockRouter
 from nonebot import get_adapter
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message
 from nonebug import App
 from pydantic_ai import Tool
-from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11, fake_private_message_event_v11
 from tests.plugins.llm.image_fakes import make_attachment
@@ -118,7 +117,7 @@ async def test_chat_continues_after_bad_attachment_and_failed_request(app: App, 
     route = respx_mock.post("https://api.example.com/chat/completions").mock(
         side_effect=[
             chat_wire_reply(content="已经记住"),
-            httpx.Response(400, json={"error": {"message": "本轮请求失败"}}),
+            httpx2.Response(400, json={"error": {"message": "本轮请求失败"}}),
             chat_wire_reply(content="继续回答"),
         ]
     )
@@ -197,7 +196,7 @@ async def test_llm_denies_group_without_available_models(app: App, mocker):
         ctx.should_finished(chat_cmd)
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_llm_chat(app: App, respx_mock: MockRouter, mock_models):
     """发送 /chat 你好得到模型回复。"""
 
@@ -248,8 +247,8 @@ async def test_responses_refusal_is_sent_and_can_be_rolled_back(app: App, mock_m
     model.provider = ProviderName.OPENAI_RESPONSES
     refusal = "抱歉，我不能回答这个问题。"
 
-    def response(number: int, part: dict[str, Any]) -> httpx.Response:
-        return httpx.Response(
+    def response(number: int, part: dict[str, Any]) -> httpx2.Response:
+        return httpx2.Response(
             200,
             json=make_responses_reply(
                 [
@@ -302,7 +301,7 @@ async def test_responses_refusal_is_sent_and_can_be_rolled_back(app: App, mock_m
 
 
 @pytest.mark.parametrize("message", ["/chat -a 你好", "/agent 你好"])
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_chat_agent_option_and_shortcut_enable_all_tools(
     app: App,
     respx_mock: MockRouter,
@@ -1002,7 +1001,7 @@ async def test_llm_rejects_unknown_model(app: App, mock_models):
         ctx.should_finished(chat_cmd)
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_llm_with_thinking(app: App, respx_mock: MockRouter, mock_models, mocker):
     """开启推理内容展示时附带思考过程"""
     from src.plugins.llm.config import plugin_config
@@ -1026,7 +1025,7 @@ async def test_llm_with_thinking(app: App, respx_mock: MockRouter, mock_models, 
         )
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_llm_with_tool(app: App, respx_mock: MockRouter, mock_models, mocker):
     """模型请求工具调用时自动执行并把结果交回模型"""
 
@@ -1043,7 +1042,7 @@ async def test_llm_with_tool(app: App, respx_mock: MockRouter, mock_models, mock
     # 第一轮返回工具调用，第二轮返回最终答复
     respx_mock.post("https://api.example.com/chat/completions").mock(
         side_effect=[
-            httpx.Response(
+            httpx2.Response(
                 200,
                 json=make_chat_reply(
                     None,
@@ -1061,7 +1060,7 @@ async def test_llm_with_tool(app: App, respx_mock: MockRouter, mock_models, mock
                     usage={**chat_usage(10, 1), "prompt_tokens_details": {"cached_tokens": 3}},
                 ),
             ),
-            httpx.Response(
+            httpx2.Response(
                 200,
                 json=make_chat_reply(
                     "成都晴，25 度",
@@ -1149,13 +1148,13 @@ async def test_vision_only_model_is_rejected_for_text_dialogue(app: App, mock_mo
         ctx.should_finished(chat_cmd)
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_llm_error_raises(app: App, respx_mock: MockRouter, mock_models):
     """API 返回错误时提示用户"""
     from src.plugins.llm.plugins.chat import chat_cmd
 
     respx_mock.post("https://api.example.com/chat/completions").mock(
-        return_value=httpx.Response(401, json={"error": {"message": "无效的密钥"}})
+        return_value=httpx2.Response(401, json={"error": {"message": "无效的密钥"}})
     )
 
     async with app.test_matcher() as ctx:
@@ -1174,7 +1173,7 @@ async def test_llm_error_raises(app: App, respx_mock: MockRouter, mock_models):
     ]
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_llm_send_md_pic_fallback(app: App, respx_mock: MockRouter, mock_models, mocker):
     """Markdown 渲染失败时退回文字回复"""
 

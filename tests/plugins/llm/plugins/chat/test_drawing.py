@@ -3,11 +3,11 @@
 import json
 from typing import Any
 
-import httpx
+import httpx2
+from httpx2_respx import MockRouter
 from nonebot import get_adapter
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message
 from nonebug import App
-from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11
 from tests.plugins.llm.image_fakes import PNG, image_response, openai_image_error
@@ -83,7 +83,7 @@ async def test_chat_can_read_attachment_with_generate_only_image_model(app: App,
     mocker.patch("src.plugins.llm.plugins.chat.send_reaction")
     send = mocker.patch.object(UniMessage, "send", autospec=True)
     chat = respx_mock.post("https://chat.example.com/v1/chat/completions").mock(
-        return_value=httpx.Response(200, json=make_chat_reply("这是一只猫", model="vision-chat")),
+        return_value=httpx2.Response(200, json=make_chat_reply("这是一只猫", model="vision-chat")),
     )
     async with app.test_matcher() as ctx:
         bot = ctx.create_bot(base=Bot, adapter=get_adapter(Adapter))
@@ -122,14 +122,14 @@ async def test_chat_image_limit_and_failed_summary_preserve_image_and_history(ap
     ]
     chat = respx_mock.post("https://chat.example.com/v1/chat/completions").mock(
         side_effect=[
-            httpx.Response(
+            httpx2.Response(
                 200,
                 json=make_chat_reply(
                     None, model="chat", finish_reason="tool_calls", usage=chat_usage(2, 3), tool_calls=tool_calls
                 ),
             ),
-            httpx.Response(500, json=openai_image_error("summary unavailable", kind="server_error")),
-            httpx.Response(200, json=make_chat_reply("刚才生成了一张猫图。", model="chat")),
+            httpx2.Response(500, json=openai_image_error("summary unavailable", kind="server_error")),
+            httpx2.Response(200, json=make_chat_reply("刚才生成了一张猫图。", model="chat")),
         ]
     )
     painter = respx_mock.post("https://image.example.com/v1/images/generations").mock(return_value=image_response(PNG))

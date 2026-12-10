@@ -3,16 +3,15 @@
 import json
 from unittest.mock import call
 
-import httpx
+import httpx2
 import pymupdf
 import pytest
-import respx
+from httpx2_respx import MockRouter
 from nonebot import get_adapter
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message, MessageSegment
 from nonebot.adapters.onebot.v11.event import Reply as OneBotReply
 from nonebot.adapters.onebot.v11.event import Sender
 from nonebug import App
-from respx import MockRouter
 
 from tests.fake import fake_group_message_event_v11, fake_private_message_event_v11
 from tests.plugins.llm.provider_fakes import chat_usage, make_chat_reply
@@ -121,7 +120,7 @@ async def test_zssm_denies_group_without_available_models(app: App, mocker):
         ctx.should_finished(zssm_cmd)
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_zssm_uses_temporary_model(app: App, respx_mock: MockRouter, zssm_model, mocker):
     """--model 仅为本次解释覆盖专用模型。"""
     from src.plugins.llm.config import ModelConfig, plugin_config
@@ -204,7 +203,7 @@ async def test_zssm_rejects_vision_only_temporary_model(app: App, zssm_model, mo
         ctx.should_finished(zssm_cmd)
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_zssm_explains_text_with_group_model(app: App, respx_mock: MockRouter, zssm_model, mocker):
     """直接输入文本时使用本群解释模型、专用提示词并关闭工具。"""
     from src.plugins.llm import data_source as group_config
@@ -281,7 +280,7 @@ async def test_zssm_explains_text_with_group_model(app: App, respx_mock: MockRou
     ]
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_zssm_agent_option_enables_web_search(app: App, respx_mock: MockRouter, zssm_model):
     """-a 为本次解释开放包含网页搜索在内的工具。"""
     route = respx_mock.post("https://api.example.com/chat/completions").respond(
@@ -312,7 +311,7 @@ async def test_zssm_agent_option_enables_web_search(app: App, respx_mock: MockRo
 
 
 @pytest.mark.parametrize("pdf_available", [True, False])
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_zssm_reads_bounded_message_links_via_tool(
     app: App, respx_mock: MockRouter, zssm_model, mocker, pdf_available
 ):
@@ -348,7 +347,7 @@ async def test_zssm_reads_bounded_message_links_via_tool(
             assert tool["function"]["parameters"]["properties"] == {}
             user_data = json.loads(payload["messages"][1]["content"])
             assert user_data["resource_urls"] == [page, pdf]
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json=make_chat_reply(
                     None,
@@ -375,7 +374,7 @@ async def test_zssm_reads_bounded_message_links_via_tool(
         else:
             assert (document["kind"], document["content"]) == ("error", "读取失败：HTTP 404")
         assert "本轮已请求读取这些链接" in results["repeat_links"]
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json=make_chat_reply('{"output":"链接解释","keywords":[],"blocked":false}', usage=chat_usage(30, 3)),
         )
@@ -397,7 +396,7 @@ async def test_zssm_reads_bounded_message_links_via_tool(
     assert page_route.calls.last.request.headers["Host"] == "example.com"
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_zssm_render_option_sends_markdown_image(
     app: App,
     respx_mock: MockRouter,
@@ -503,7 +502,7 @@ async def test_zssm_logs_unexpected_failure_as_error(app: App, zssm_model, mocke
     )
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_zssm_separates_reply_and_focus(app: App, respx_mock: MockRouter, zssm_model):
     """回复消息是解释目标，命令后的文本只作为关注点。"""
     route = respx_mock.post("https://api.example.com/chat/completions").respond(
@@ -544,7 +543,7 @@ async def test_zssm_separates_reply_and_focus(app: App, respx_mock: MockRouter, 
 
 
 @pytest.mark.parametrize("current_text", ["Python GIL", ""])
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_zssm_handles_empty_reply(app: App, respx_mock: MockRouter, zssm_model, current_text):
     """空引用可以跳过，有其他文字时直接解释并注明引用为空。"""
     from src.plugins.llm.plugins.zssm import zssm_cmd
@@ -588,7 +587,7 @@ async def test_zssm_handles_empty_reply(app: App, respx_mock: MockRouter, zssm_m
 
 
 @pytest.mark.parametrize("remaining_input", ["text", "image", "none"])
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_zssm_handles_unreadable_image(app: App, respx_mock: MockRouter, zssm_model, mocker, remaining_input):
     """一张图片下载失败时说明图片位置，并继续解释可用的正文或图片。"""
     from src.plugins.llm import data_source as group_config
@@ -699,7 +698,7 @@ async def test_fetch_images_uses_multimodal_input(app: App, mocker):
         await fetch_images([Image(raw=png)], event, mocker.Mock(), {})
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_vision_model_describes_images(app: App, respx_mock: MockRouter, zssm_model):
     """文本解释模型可复用模型列表中的独立视觉模型。"""
     from src.plugins.llm.plugins.zssm.data_source import describe_images
@@ -733,7 +732,7 @@ async def test_vision_model_describes_images(app: App, respx_mock: MockRouter, z
 
 
 @pytest.mark.parametrize("vision_allowed", [True, False])
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_zssm_selects_only_group_vision_for_fallback(
     app: App, respx_mock: MockRouter, zssm_model, mocker, vision_allowed
 ):
@@ -806,7 +805,7 @@ async def test_bundled_fetch_rejects_private_and_fake_dns_addresses(app: App, mo
     resolve.assert_awaited_once_with("example.com")
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_bundled_fetch_blocks_private_redirect(app: App, respx_mock: MockRouter, mocker):
     """直接抓取会校验重定向，私有地址不会触发请求。"""
     from src.plugins.llm.plugins.zssm.data_source import message_link_tool
@@ -821,7 +820,7 @@ async def test_bundled_fetch_blocks_private_redirect(app: App, respx_mock: MockR
     resolve.assert_awaited_once_with("example.com")
 
 
-@respx.mock(assert_all_called=True)
+@pytest.mark.respx(assert_all_called=True)
 async def test_bundled_fetch_limits_download_size(app: App, respx_mock: MockRouter, mocker):
     """消息链接的下载沿用网页读取工具的字节数上限。"""
     from src.plugins.llm.config import plugin_config

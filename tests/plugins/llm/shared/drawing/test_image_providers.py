@@ -5,12 +5,11 @@ import json
 from copy import deepcopy
 from io import BytesIO
 
-import httpx
 import httpx2
 import pytest
+from httpx2_respx import MockRouter
 from nonebug import App
 from PIL import Image
-from respx import MockRouter
 
 from tests.plugins.llm.image_fakes import (
     image_response,
@@ -220,7 +219,7 @@ async def test_official_static_model_edits_references(app, respx_mock, model_id)
     assert "不支持动态 GIF" in image_options_error(model, ImageRequestOptions(output_format="gif"))
     assert "16 的倍数" in image_options_error(model, ImageRequestOptions(size="1535x1024"))
     route = respx_mock.post(f"{OFFICIAL_URL}/images/edits").mock(
-        return_value=httpx.Response(200, json=make_images_reply(PNG, usage=images_usage(3, 5)))
+        return_value=httpx2.Response(200, json=make_images_reply(PNG, usage=images_usage(3, 5)))
     )
 
     result = await generate_images(
@@ -309,7 +308,7 @@ async def test_official_gif_overrides_only_requested_fields(app, respx_mock):
     assert caps.explicit_frames
     assert caps.defaults == ImageRequestOptions(size="320x320", frame_count=9)
     route = respx_mock.post(f"{OFFICIAL_URL}/images/generations").mock(
-        return_value=httpx.Response(200, json=make_images_reply(GIF, output_format="gif"))
+        return_value=httpx2.Response(200, json=make_images_reply(GIF, output_format="gif"))
     )
 
     result = await generate_images(
@@ -358,7 +357,7 @@ async def test_gateway_keeps_declared_gif_and_private_fields(app, respx_mock):
         await generate_images(model, "改色", images=[image_from_bytes(PNG)])
     assert not respx_mock.calls
     route = respx_mock.post(f"{GATEWAY_URL}/images/generations").mock(
-        return_value=httpx.Response(200, json=make_images_reply(GIF, output_format="gif"))
+        return_value=httpx2.Response(200, json=make_images_reply(GIF, output_format="gif"))
     )
 
     result = await generate_images(model, "画动图", options=ImageRequestOptions("gif", "500x300"))
@@ -443,7 +442,7 @@ async def test_images_keeps_configured_request_and_zero_usage(app, respx_mock, m
         extra_body={"model": "unused", "prompt": "unused", "output_format": "jpeg", "output_compression": 0},
     )
     route = respx_mock.post(f"{GATEWAY_URL}/nested/v1/images/generations").mock(
-        return_value=httpx.Response(200, json=make_images_reply(JPEG, usage=images_usage(0, 0), output_format="jpeg"))
+        return_value=httpx2.Response(200, json=make_images_reply(JPEG, usage=images_usage(0, 0), output_format="jpeg"))
     )
     client_init = mocker.spy(httpx2.AsyncClient, "__init__")
 
@@ -487,7 +486,7 @@ async def test_images_preserves_service_errors_without_retrying(app, respx_mock,
     from src.plugins.llm.shared.drawing.providers import generate_images
 
     model = ModelConfig(name="painter", provider=ProviderName.OPENAI_IMAGES, base_url=GATEWAY_URL)
-    route = respx_mock.post(f"{GATEWAY_URL}/images/generations").mock(return_value=httpx.Response(status, **body))
+    route = respx_mock.post(f"{GATEWAY_URL}/images/generations").mock(return_value=httpx2.Response(status, **body))
 
     with pytest.raises(ProviderError, match=message) as error:
         await generate_images(model, "画山")
@@ -593,8 +592,8 @@ async def test_responses_drawing_builds_native_image_tool_and_preserves_usage(
     new_image = {**prior_image, "id": "ig_2"}
     route = respx_mock.post(f"{OFFICIAL_URL}/responses").mock(
         side_effect=[
-            httpx.Response(200, json=make_responses_reply([prior_image], model=model.model)),
-            httpx.Response(
+            httpx2.Response(200, json=make_responses_reply([prior_image], model=model.model)),
+            httpx2.Response(
                 200, json=make_responses_reply([new_image], model=model.model, usage=responses_usage(8, 11, cached=2))
             ),
         ]
