@@ -794,7 +794,7 @@ requires-dist = [
     { name = "nb-cli", specifier = ">=1.7.4" },
     { name = "nonebot-adapter-discord", specifier = ">=1.1.11" },
     { name = "nonebot-adapter-dodo", specifier = ">=0.2.1" },
-    { name = "nonebot-adapter-feishu", specifier = ">=2.8.0" },
+    { name = "nonebot-adapter-feishu", specifier = ">=3.2.0" },
     { name = "nonebot-adapter-kaiheila", specifier = ">=0.3.4" },
     { name = "nonebot-adapter-onebot", specifier = ">=2.4.6" },
     { name = "nonebot-adapter-qq", specifier = ">=1.7.4" },
@@ -2369,16 +2369,16 @@ wheels = [
 
 [[package]]
 name = "nonebot-adapter-feishu"
-version = "3.1.0"
+version = "3.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx2" },
     { name = "larkify", extra = ["crypto", "ws"] },
     { name = "nonebot2" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fc/3e/4331cfd1a98eae391b7b9df7117b5f863087e350d4642fde33b9f71c7761/nonebot_adapter_feishu-3.1.0.tar.gz", hash = "sha256:e89239387c8a175f7cc8bfcbe806c4012b319bb756dabcadc2c1d5b4896dd718", size = 22567, upload-time = "2026-11-11T16:05:07.008Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/80/fe/5f46f63793eded8f91edd138eb18182a23d68781e6b18c66ba131ce26a26/nonebot_adapter_feishu-3.2.0.tar.gz", hash = "sha256:6083164ffc229443f81245c796cae46f24e7198d0f370badc9751ea9a79e189d", size = 24751, upload-time = "2026-12-18T07:35:43.294Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7c/a3/42dc50530b8a7cfe7ccdf28fbba60d7db139e86526575c4122dbfe1abc71/nonebot_adapter_feishu-3.1.0-py3-none-any.whl", hash = "sha256:8322315542b80c3fe331e6f6566770efc18d9c8a26b1d2fd3284ad13a9a93372", size = 26263, upload-time = "2026-11-11T16:05:05.913Z" },
+    { url = "https://files.pythonhosted.org/packages/fa/b1/b3ec23c582067dfd7d0dc3d0d3f3678def34d0fe48263788f7190292341c/nonebot_adapter_feishu-3.2.0-py3-none-any.whl", hash = "sha256:a1f76a1201645163235dc6ebbf7aeb86746174761ed216de1507d4039d599ce6", size = 28596, upload-time = "2026-12-18T07:35:42.529Z" },
 ]
 
 [[package]]
