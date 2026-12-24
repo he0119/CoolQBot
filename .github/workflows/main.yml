@@ -150,8 +150,8 @@ jobs:
           echo "正在启动浏览器容器..."
           docker run -d --name "$BROWSER" --network "$NET" --network-alias playwright \
             --init --ipc=host --user pwuser --workdir /home/pwuser \
-            mcr.microsoft.com/playwright:v1.64.1-noble \
-            /bin/sh -c "npx -y playwright@1.64.1 run-server --port 53333 --host 0.0.0.0" > /dev/null
+            mcr.microsoft.com/playwright:v1.66.1-noble \
+            /bin/sh -c "npx -y playwright@1.66.1 run-server --port 53333 --host 0.0.0.0" > /dev/null
 
           # 从同一 Docker 网络中的另一个容器检查服务名和端口。
           echo "正在检查 Docker 网络 $NET 中的浏览器地址..."
